@@ -1,19 +1,15 @@
 
-using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Configuration;
-using System.Net;
-using System.Net.Mail;
-using System.Net.Http.Headers;
-using System.Text;
-using System.Text.Json;
+using Microsoft.Extensions.Logging;
+using MailKit.Net.Smtp;
+using MailKit.Security;
+using MimeKit;
 
 namespace NCBA.DCL.Services;
 
 public class EmailService : IEmailService
 {
     private readonly ILogger<EmailService> _logger;
-    private readonly IConfiguration _configuration;
-    private readonly IHttpClientFactory _httpClientFactory;
     private readonly string? _smtpHost;
     private readonly int _smtpPort;
     private readonly string? _smtpUser;
@@ -21,13 +17,10 @@ public class EmailService : IEmailService
     private readonly bool _smtpSecure;
     private readonly string? _emailFrom;
     private readonly string _loginUrl;
-    private readonly string? _sendGridApiKey;
 
-    public EmailService(ILogger<EmailService> logger, IConfiguration configuration, IHttpClientFactory httpClientFactory)
+    public EmailService(ILogger<EmailService> logger, IConfiguration configuration)
     {
         _logger = logger;
-        _configuration = configuration;
-        _httpClientFactory = httpClientFactory;
 
         // Read SMTP configuration from environment or appsettings
         _smtpHost =
@@ -68,10 +61,6 @@ public class EmailService : IEmailService
             ?? Environment.GetEnvironmentVariable("EMAIL_FROM")
             ?? _smtpUser;
 
-        _sendGridApiKey =
-            configuration["EmailSettings:SendGridApiKey"]
-            ?? Environment.GetEnvironmentVariable("SENDGRID_API_KEY");
-
         _loginUrl =
             configuration["EmailSettings:LoginUrl"]
             ?? configuration["Frontend:LoginUrl"]
@@ -90,7 +79,6 @@ public class EmailService : IEmailService
             $"SMTP_PORT: {(_smtpPort > 0 ? "✅ set" : "❌ missing")}, " +
             $"SMTP_USER: {(_smtpUser != null ? "✅ set" : "❌ missing")}, " +
             $"SMTP_SECURE: {(_smtpSecure ? "✅ true" : "❌ false")}, " +
-                $"SENDGRID: {(!string.IsNullOrWhiteSpace(_sendGridApiKey) ? "✅ set" : "❌ missing")}, " +
             $"EMAIL_FROM: {(_emailFrom != null ? $"✅ {_emailFrom}" : "❌ missing")}, " +
             $"LOGIN_URL: {(!string.IsNullOrWhiteSpace(_loginUrl) ? $"✅ {_loginUrl}" : "❌ missing")}");
     }
@@ -140,6 +128,59 @@ public class EmailService : IEmailService
         return htmlBody + Environment.NewLine + loginButtonHtml;
     }
 
+    private IEnumerable<(string Host, int Port, bool Secure)> GetSmtpDeliveryAttempts()
+    {
+        if (string.IsNullOrWhiteSpace(_smtpHost) || string.IsNullOrWhiteSpace(_smtpUser))
+        {
+            yield break;
+        }
+
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        bool TryRegister(string host, int port, bool secure)
+        {
+            if (string.IsNullOrWhiteSpace(host) || port <= 0)
+            {
+                return false;
+            }
+
+            return seen.Add($"{host}:{port}:{secure}");
+        }
+
+        if (TryRegister(_smtpHost, _smtpPort, _smtpSecure))
+        {
+            yield return (_smtpHost, _smtpPort, _smtpSecure);
+        }
+
+        if (_smtpHost.Equals("smtp.gmail.com", StringComparison.OrdinalIgnoreCase))
+        {
+            if (TryRegister(_smtpHost, 465, true))
+            {
+                yield return (_smtpHost, 465, true);
+            }
+
+            if (TryRegister(_smtpHost, 587, true))
+            {
+                yield return (_smtpHost, 587, true);
+            }
+        }
+    }
+
+    private static SecureSocketOptions GetSecureSocketOptions(int port, bool secure)
+    {
+        if (!secure)
+        {
+            return SecureSocketOptions.None;
+        }
+
+        return port switch
+        {
+            465 => SecureSocketOptions.SslOnConnect,
+            587 => SecureSocketOptions.StartTls,
+            _ => SecureSocketOptions.Auto
+        };
+    }
+
     // ✅ Generic email sending method (aligns with Node.js sendEmail)
     private async Task<bool> SendEmailAsync(string to, string subject, string htmlBody)
     {
@@ -152,53 +193,60 @@ public class EmailService : IEmailService
         Exception? smtpException = null;
 
         _logger.LogInformation(
-            "📨 Email dispatch requested. To: {To} | Subject: {Subject} | SMTP: {Host}:{Port} | Secure: {Secure} | SendGridConfigured: {SendGridConfigured}",
+            "📨 Email dispatch requested. To: {To} | Subject: {Subject} | SMTP: {Host}:{Port} | Secure: {Secure}",
             to,
             subject,
             _smtpHost ?? "<none>",
             _smtpPort,
-            _smtpSecure,
-            !string.IsNullOrWhiteSpace(_sendGridApiKey));
+            _smtpSecure);
 
-        if (!string.IsNullOrWhiteSpace(_smtpHost) && !string.IsNullOrWhiteSpace(_smtpUser))
+        foreach (var attempt in GetSmtpDeliveryAttempts())
         {
             try
             {
-                using (var client = new SmtpClient(_smtpHost, _smtpPort))
+                using var client = new SmtpClient();
+                var socketOptions = GetSecureSocketOptions(attempt.Port, attempt.Secure);
+                client.Timeout = 30000;
+
+                await client.ConnectAsync(attempt.Host, attempt.Port, socketOptions);
+
+                if (!string.IsNullOrWhiteSpace(_smtpUser) && !string.IsNullOrWhiteSpace(_smtpPass))
                 {
-                    client.UseDefaultCredentials = false;
-                    client.EnableSsl = _smtpSecure;
-                    client.DeliveryMethod = SmtpDeliveryMethod.Network;
-                    client.Credentials = new NetworkCredential(_smtpUser, _smtpPass);
-                    client.Timeout = 10000;
-
-                    using (var mailMessage = new MailMessage(_emailFrom ?? _smtpUser, to))
-                    {
-                        mailMessage.Subject = subject;
-                        mailMessage.Body = htmlBody;
-                        mailMessage.IsBodyHtml = true;
-
-                        await client.SendMailAsync(mailMessage);
-                        _logger.LogInformation("✅ [EMAIL SENT VIA SMTP] To: {To} | Subject: {Subject}", to, subject);
-                        return true;
-                    }
+                    await client.AuthenticateAsync(_smtpUser, _smtpPass);
                 }
+
+                var message = new MimeMessage();
+                message.From.Add(MailboxAddress.Parse(_emailFrom ?? _smtpUser));
+                message.To.Add(MailboxAddress.Parse(to));
+                message.Subject = subject;
+                message.Body = new BodyBuilder
+                {
+                    HtmlBody = htmlBody,
+                    TextBody = StripHtml(htmlBody)
+                }.ToMessageBody();
+
+                await client.SendAsync(message);
+                await client.DisconnectAsync(true);
+
+                _logger.LogInformation(
+                    "✅ [EMAIL SENT VIA SMTP] To: {To} | Subject: {Subject} | Transport: {Host}:{Port} | SocketOptions: {SocketOptions}",
+                    to,
+                    subject,
+                    attempt.Host,
+                    attempt.Port,
+                    socketOptions);
+                return true;
             }
             catch (Exception ex)
             {
                 smtpException = ex;
                 _logger.LogWarning(ex,
-                    "⚠️ SMTP email delivery failed for {To} via {Host}:{Port} (Secure: {Secure}). Will try HTTP provider fallback if configured.",
+                    "⚠️ SMTP email delivery failed for {To} via {Host}:{Port} (Secure: {Secure}).",
                     to,
-                    _smtpHost,
-                    _smtpPort,
-                    _smtpSecure);
+                    attempt.Host,
+                    attempt.Port,
+                    attempt.Secure);
             }
-        }
-
-        if (await SendEmailViaSendGridAsync(to, subject, htmlBody))
-        {
-            return true;
         }
 
         if (smtpException != null)
@@ -207,62 +255,10 @@ public class EmailService : IEmailService
         }
         else
         {
-            _logger.LogWarning("⚠️ No email transport configured for {To}. SMTP and SendGrid are both unavailable.", to);
+            _logger.LogWarning("⚠️ No SMTP transport configured for {To}.", to);
         }
 
         return false;
-    }
-
-    private async Task<bool> SendEmailViaSendGridAsync(string to, string subject, string htmlBody)
-    {
-        if (string.IsNullOrWhiteSpace(_sendGridApiKey) || string.IsNullOrWhiteSpace(_emailFrom))
-        {
-            return false;
-        }
-
-        try
-        {
-            var client = _httpClientFactory.CreateClient();
-            client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", _sendGridApiKey);
-
-            var payload = new
-            {
-                personalizations = new[]
-                {
-                    new { to = new[] { new { email = to } } }
-                },
-                from = new { email = _emailFrom },
-                subject,
-                content = new object[]
-                {
-                    new { type = "text/plain", value = StripHtml(htmlBody) },
-                    new { type = "text/html", value = htmlBody }
-                },
-                tracking_settings = new
-                {
-                    click_tracking = new { enable = false, enable_text = false }
-                }
-            };
-
-            using var response = await client.PostAsync(
-                "https://api.sendgrid.com/v3/mail/send",
-                new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json"));
-
-            if (!response.IsSuccessStatusCode)
-            {
-                var errorBody = await response.Content.ReadAsStringAsync();
-                _logger.LogWarning("⚠️ SendGrid email delivery failed for {To}. Status: {Status}. Body: {Body}", to, (int)response.StatusCode, errorBody);
-                return false;
-            }
-
-            _logger.LogInformation("✅ [EMAIL SENT VIA SENDGRID] To: {To} | Subject: {Subject}", to, subject);
-            return true;
-        }
-        catch (Exception ex)
-        {
-            _logger.LogWarning(ex, "⚠️ SendGrid email delivery threw an exception for {To}", to);
-            return false;
-        }
     }
 
     private static string StripHtml(string html)

@@ -184,12 +184,19 @@ public class AuthController : ControllerBase
             // ✅ Send MFA code via email to all users
             try
             {
-                await _emailService.SendEmailVerificationCodeAsync(
+                var emailSent = await _emailService.SendEmailVerificationCodeAsync(
                     user.Email,
                     mfaCode,
                     expiryMinutes: 10
                 );
-                _logger.LogInformation($"📧 MFA code sent to email: {user.Email}");
+                if (emailSent)
+                {
+                    _logger.LogInformation($"📧 MFA code sent to email: {user.Email}");
+                }
+                else
+                {
+                    _logger.LogWarning("⚠️ MFA email dispatch failed for {Email}", user.Email);
+                }
             }
             catch (Exception emailEx)
             {
@@ -361,12 +368,19 @@ public class AuthController : ControllerBase
             // ✅ Send new MFA code via email to all users
             try
             {
-                await _emailService.SendEmailVerificationCodeAsync(
+                var emailSent = await _emailService.SendEmailVerificationCodeAsync(
                     mfaRecord.User!.Email,
                     newCode,
                     expiryMinutes: 5
                 );
-                _logger.LogInformation($"📧 MFA code resent to {mfaRecord.User.Email}");
+                if (emailSent)
+                {
+                    _logger.LogInformation($"📧 MFA code resent to {mfaRecord.User.Email}");
+                }
+                else
+                {
+                    _logger.LogWarning("⚠️ MFA email resend failed for {Email}", mfaRecord.User.Email);
+                }
             }
             catch (Exception emailEx)
             {
@@ -885,7 +899,13 @@ public class AuthController : ControllerBase
             await _context.SaveChangesAsync();
 
             // Send verification email
-            await _emailService.SendEmailVerificationCodeAsync(request.Email, verificationCode, expiryMinutes: 15);
+            var emailSent = await _emailService.SendEmailVerificationCodeAsync(request.Email, verificationCode, expiryMinutes: 15);
+
+            if (!emailSent)
+            {
+                _logger.LogWarning("⚠️ Email verification dispatch failed for {Email}", request.Email);
+                return StatusCode(502, new { message = "Verification code could not be delivered. Check email transport settings and try again." });
+            }
 
             _logger.LogInformation($"Email verification code sent to {request.Email}");
 

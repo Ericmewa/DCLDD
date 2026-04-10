@@ -71,7 +71,7 @@ public class DeferralController : ControllerBase
                 return StatusCode(502, new
                 {
                     success = false,
-                    message = "Notification request processed, but no emails were delivered. Configure SendGrid or restore outbound SMTP access.",
+                    message = "Notification request processed, but no emails were delivered. Verify SMTP configuration and outbound SMTP access.",
                     attempted = recipients.Count,
                     sent = 0
                 });
@@ -435,6 +435,7 @@ public class DeferralController : ControllerBase
 
             var attemptedRecipients = 0;
             var notifiedRoles = new List<string>();
+            var notifiedRecipients = new List<string>();
             var emailDispatchError = false;
 
             try
@@ -472,6 +473,7 @@ public class DeferralController : ControllerBase
                     .Where(r => !string.IsNullOrWhiteSpace(r))
                     .Distinct(StringComparer.OrdinalIgnoreCase)
                     .ToList();
+                notifiedRecipients = recipientDirectory.Keys.ToList();
 
                 foreach (var recipient in recipientDirectory)
                 {
@@ -514,6 +516,7 @@ public class DeferralController : ControllerBase
                 emailNotification = new
                 {
                     attemptedRecipients,
+                    notifiedRecipients,
                     notifiedRoles,
                     hadDispatchError = emailDispatchError
                 }
