@@ -4,12 +4,33 @@ using Microsoft.Extensions.Logging;
 using MailKit.Net.Smtp;
 using MailKit.Security;
 using MimeKit;
+using System.Text;
+using System.Text.Json;
 
 namespace NCBA.DCL.Services;
 
 public class EmailService : IEmailService
 {
+    private sealed class ResendDeliveryException : Exception
+    {
+        public int StatusCode { get; }
+        public bool IsPermanent { get; }
+
+        public ResendDeliveryException(int statusCode, string message)
+            : base(message)
+        {
+            StatusCode = statusCode;
+            IsPermanent = statusCode is 400 or 401 or 403 or 422;
+        }
+    }
+
+    private const int SmtpAttemptTimeoutMilliseconds = 8000;
+    private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
     private readonly ILogger<EmailService> _logger;
+    private readonly IHttpClientFactory _httpClientFactory;
+    private readonly string? _emailProvider;
+    private readonly string? _resendApiKey;
+    private readonly string _resendBaseUrl;
     private readonly string? _smtpHost;
     private readonly int _smtpPort;
     private readonly string? _smtpUser;
@@ -18,15 +39,29 @@ public class EmailService : IEmailService
     private readonly string? _emailFrom;
     private readonly string _loginUrl;
 
-    public EmailService(ILogger<EmailService> logger, IConfiguration configuration)
+    public EmailService(ILogger<EmailService> logger, IConfiguration configuration, IHttpClientFactory httpClientFactory)
     {
         _logger = logger;
+        _httpClientFactory = httpClientFactory;
+
+        _emailProvider = FirstNonEmpty(
+            configuration["EmailSettings:Provider"],
+            Environment.GetEnvironmentVariable("EMAIL_PROVIDER"));
+
+        _resendApiKey = FirstNonEmpty(
+            configuration["EmailSettings:ResendApiKey"],
+            Environment.GetEnvironmentVariable("RESEND_API_KEY"));
+
+        _resendBaseUrl = FirstNonEmpty(
+            configuration["EmailSettings:ResendBaseUrl"],
+            Environment.GetEnvironmentVariable("RESEND_BASE_URL"))
+            ?? "https://api.resend.com";
 
         // Read SMTP configuration from environment or appsettings
-        _smtpHost =
-            configuration["EmailSettings:SmtpHost"]
-            ?? Environment.GetEnvironmentVariable("SMTP_HOST")
-            ?? Environment.GetEnvironmentVariable("EMAIL_HOST");
+        _smtpHost = FirstNonEmpty(
+            configuration["EmailSettings:SmtpHost"],
+            Environment.GetEnvironmentVariable("SMTP_HOST"),
+            Environment.GetEnvironmentVariable("EMAIL_HOST"));
 
         var smtpPortRaw =
             configuration["EmailSettings:SmtpPort"]
@@ -34,15 +69,15 @@ public class EmailService : IEmailService
             ?? Environment.GetEnvironmentVariable("EMAIL_PORT");
         _smtpPort = int.TryParse(smtpPortRaw, out var port) ? port : 587;
 
-        _smtpUser =
-            configuration["EmailSettings:SmtpUser"]
-            ?? Environment.GetEnvironmentVariable("SMTP_USER")
-            ?? Environment.GetEnvironmentVariable("EMAIL_USER");
+        _smtpUser = FirstNonEmpty(
+            configuration["EmailSettings:SmtpUser"],
+            Environment.GetEnvironmentVariable("SMTP_USER"),
+            Environment.GetEnvironmentVariable("EMAIL_USER"));
 
-        _smtpPass =
-            configuration["EmailSettings:SmtpPass"]
-            ?? Environment.GetEnvironmentVariable("SMTP_PASS")
-            ?? Environment.GetEnvironmentVariable("EMAIL_PASS");
+        _smtpPass = FirstNonEmpty(
+            configuration["EmailSettings:SmtpPass"],
+            Environment.GetEnvironmentVariable("SMTP_PASS"),
+            Environment.GetEnvironmentVariable("EMAIL_PASS"));
 
         var smtpSecureRaw =
             configuration["EmailSettings:SmtpSecure"]
@@ -56,31 +91,86 @@ public class EmailService : IEmailService
             _smtpSecure = _smtpPort == 465 || _smtpPort == 587;
         }
 
-        _emailFrom =
-            configuration["EmailSettings:EmailFrom"]
-            ?? Environment.GetEnvironmentVariable("EMAIL_FROM")
-            ?? _smtpUser;
+        _emailFrom = FirstNonEmpty(
+            configuration["EmailSettings:EmailFrom"],
+            Environment.GetEnvironmentVariable("EMAIL_FROM"),
+            _smtpUser);
 
-        _loginUrl =
-            configuration["EmailSettings:LoginUrl"]
-            ?? configuration["Frontend:LoginUrl"]
-            ?? Environment.GetEnvironmentVariable("APP_LOGIN_URL")
-            ?? Environment.GetEnvironmentVariable("APP_URL")
+        _loginUrl = FirstNonEmpty(
+            configuration["EmailSettings:LoginUrl"],
+            configuration["Frontend:LoginUrl"],
+            Environment.GetEnvironmentVariable("APP_LOGIN_URL"),
+            Environment.GetEnvironmentVariable("APP_URL"))
             ?? "http://localhost:5173/login";
 
         // Log configuration status
         LogEmailConfig();
     }
 
+    private static string? FirstNonEmpty(params string?[] values)
+    {
+        foreach (var value in values)
+        {
+            if (!string.IsNullOrWhiteSpace(value))
+            {
+                return value.Trim();
+            }
+        }
+
+        return null;
+    }
+
     private void LogEmailConfig()
     {
         _logger.LogInformation("📧 Email Service Config: " +
-            $"SMTP_HOST: {(_smtpHost != null ? "✅ set" : "❌ missing")}, " +
+            $"PROVIDER: {(!string.IsNullOrWhiteSpace(_emailProvider) ? _emailProvider : "SMTP")}, " +
+            $"RESEND_API_KEY: {(!string.IsNullOrWhiteSpace(_resendApiKey) ? "✅ set" : "❌ missing")}, " +
+            $"SMTP_HOST: {(!string.IsNullOrWhiteSpace(_smtpHost) ? "✅ set" : "❌ missing")}, " +
             $"SMTP_PORT: {(_smtpPort > 0 ? "✅ set" : "❌ missing")}, " +
-            $"SMTP_USER: {(_smtpUser != null ? "✅ set" : "❌ missing")}, " +
+            $"SMTP_USER: {(!string.IsNullOrWhiteSpace(_smtpUser) ? "✅ set" : "❌ missing")}, " +
             $"SMTP_SECURE: {(_smtpSecure ? "✅ true" : "❌ false")}, " +
-            $"EMAIL_FROM: {(_emailFrom != null ? $"✅ {_emailFrom}" : "❌ missing")}, " +
+            $"EMAIL_FROM: {(!string.IsNullOrWhiteSpace(_emailFrom) ? $"✅ {_emailFrom}" : "❌ missing")}, " +
             $"LOGIN_URL: {(!string.IsNullOrWhiteSpace(_loginUrl) ? $"✅ {_loginUrl}" : "❌ missing")}");
+    }
+
+    private bool CanUseResend()
+    {
+        return !string.IsNullOrWhiteSpace(_resendApiKey);
+    }
+
+    private async Task<bool> SendViaResendAsync(string to, string subject, string htmlBody)
+    {
+        var sender = FirstNonEmpty(_emailFrom, _smtpUser);
+        if (string.IsNullOrWhiteSpace(sender))
+        {
+            throw new InvalidOperationException("Email sender address is required for Resend delivery.");
+        }
+
+        using var client = _httpClientFactory.CreateClient();
+        using var request = new HttpRequestMessage(HttpMethod.Post, $"{_resendBaseUrl.TrimEnd('/')}/emails");
+        request.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", _resendApiKey);
+        request.Content = new StringContent(
+            JsonSerializer.Serialize(new
+            {
+                from = sender,
+                to = new[] { to },
+                subject,
+                html = htmlBody,
+                text = StripHtml(htmlBody)
+            }, JsonOptions),
+            Encoding.UTF8,
+            "application/json");
+
+        using var response = await client.SendAsync(request);
+        var responseBody = await response.Content.ReadAsStringAsync();
+
+        if (!response.IsSuccessStatusCode)
+        {
+            throw new ResendDeliveryException((int)response.StatusCode, $"Resend API returned {(int)response.StatusCode}: {responseBody}");
+        }
+
+        _logger.LogInformation("✅ [EMAIL SENT VIA RESEND] To: {To} | Subject: {Subject}", to, subject);
+        return true;
     }
 
     private string BuildLoginButtonHtml()
@@ -190,7 +280,26 @@ public class EmailService : IEmailService
         }
 
         htmlBody = EnsureLoginButtonInEmail(htmlBody);
+
+        if (CanUseResend())
+        {
+            try
+            {
+                return await SendViaResendAsync(to, subject, htmlBody);
+            }
+            catch (ResendDeliveryException ex) when (ex.IsPermanent)
+            {
+                _logger.LogError(ex, "❌ Resend email delivery failed permanently for {To}. SMTP fallback skipped because the Resend configuration must be fixed.", to);
+                return false;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "⚠️ Resend email delivery failed for {To}. Falling back to SMTP if available.", to);
+            }
+        }
+
         Exception? smtpException = null;
+        var attemptSummaries = new List<string>();
 
         _logger.LogInformation(
             "📨 Email dispatch requested. To: {To} | Subject: {Subject} | SMTP: {Host}:{Port} | Secure: {Secure}",
@@ -206,7 +315,7 @@ public class EmailService : IEmailService
             {
                 using var client = new SmtpClient();
                 var socketOptions = GetSecureSocketOptions(attempt.Port, attempt.Secure);
-                client.Timeout = 30000;
+                client.Timeout = SmtpAttemptTimeoutMilliseconds;
 
                 await client.ConnectAsync(attempt.Host, attempt.Port, socketOptions);
 
@@ -240,6 +349,7 @@ public class EmailService : IEmailService
             catch (Exception ex)
             {
                 smtpException = ex;
+                attemptSummaries.Add($"{attempt.Host}:{attempt.Port} ({GetSecureSocketOptions(attempt.Port, attempt.Secure)}) => {ex.GetType().Name}: {ex.Message}");
                 _logger.LogWarning(ex,
                     "⚠️ SMTP email delivery failed for {To} via {Host}:{Port} (Secure: {Secure}).",
                     to,
@@ -251,7 +361,12 @@ public class EmailService : IEmailService
 
         if (smtpException != null)
         {
-            _logger.LogError(smtpException, "❌ Failed to send email to {To}. Subject: {Subject}", to, subject);
+            _logger.LogError(
+                smtpException,
+                "❌ Failed to send email to {To}. Subject: {Subject}. Attempted transports: {Attempts}",
+                to,
+                subject,
+                attemptSummaries.Count > 0 ? string.Join(" | ", attemptSummaries) : "none");
         }
         else
         {

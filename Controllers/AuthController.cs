@@ -17,6 +17,7 @@ public class AuthController : ControllerBase
     private const int MaxPasswordAttempts = 3;
     private readonly ApplicationDbContext _context;
     private readonly JwtTokenGenerator _tokenGenerator;
+    private readonly IHostEnvironment _hostEnvironment;
     private readonly IMFAService _mfaService;
     private readonly ISSOService _ssoService;
     private readonly IEmailService _emailService;
@@ -25,6 +26,7 @@ public class AuthController : ControllerBase
     public AuthController(
         ApplicationDbContext context,
         JwtTokenGenerator tokenGenerator,
+        IHostEnvironment hostEnvironment,
         IMFAService mfaService,
         ISSOService ssoService,
         IEmailService emailService,
@@ -32,6 +34,7 @@ public class AuthController : ControllerBase
     {
         _context = context;
         _tokenGenerator = tokenGenerator;
+        _hostEnvironment = hostEnvironment;
         _mfaService = mfaService;
         _ssoService = ssoService;
         _emailService = emailService;
@@ -196,12 +199,35 @@ public class AuthController : ControllerBase
                 else
                 {
                     _logger.LogWarning("⚠️ MFA email dispatch failed for {Email}", user.Email);
+
+                    if (!_hostEnvironment.IsDevelopment())
+                    {
+                        _context.EmailMFACodes.Remove(emailMFARecord);
+                        await _context.SaveChangesAsync();
+                        return StatusCode(502, new
+                        {
+                            message = "MFA code could not be delivered. Check email transport settings and try again."
+                        });
+                    }
+
+                    _logger.LogWarning("Development fallback enabled for {Email}; returning MFA test code because SMTP delivery is unavailable.", user.Email);
                 }
             }
             catch (Exception emailEx)
             {
                 _logger.LogError(emailEx, $"Failed to send MFA code to {user.Email}");
-                // Don't fail login if email fails, but log it
+
+                if (!_hostEnvironment.IsDevelopment())
+                {
+                    _context.EmailMFACodes.Remove(emailMFARecord);
+                    await _context.SaveChangesAsync();
+                    return StatusCode(502, new
+                    {
+                        message = "MFA code could not be delivered. Check email transport settings and try again."
+                    });
+                }
+
+                _logger.LogWarning("Development fallback enabled for {Email}; returning MFA test code after SMTP exception.", user.Email);
             }
 
             // ✅ Also prepare SMS code for phone number (0719266515 or user's phone)
@@ -380,11 +406,31 @@ public class AuthController : ControllerBase
                 else
                 {
                     _logger.LogWarning("⚠️ MFA email resend failed for {Email}", mfaRecord.User.Email);
+
+                    if (!_hostEnvironment.IsDevelopment())
+                    {
+                        return StatusCode(502, new
+                        {
+                            message = "MFA code resend could not be delivered. Check email transport settings and try again."
+                        });
+                    }
+
+                    _logger.LogWarning("Development fallback enabled for {Email}; returning new MFA test code because resend email delivery is unavailable.", mfaRecord.User.Email);
                 }
             }
             catch (Exception emailEx)
             {
                 _logger.LogError(emailEx, $"Failed to resend MFA code to {mfaRecord.User?.Email}");
+
+                if (!_hostEnvironment.IsDevelopment())
+                {
+                    return StatusCode(502, new
+                    {
+                        message = "MFA code resend could not be delivered. Check email transport settings and try again."
+                    });
+                }
+
+                _logger.LogWarning("Development fallback enabled for {Email}; returning new MFA test code after SMTP resend exception.", mfaRecord.User?.Email);
             }
 
             // ✅ Also prepare SMS code resend for phone number
@@ -403,8 +449,11 @@ public class AuthController : ControllerBase
 
             return Ok(new
             {
-                message = "MFA code resent successfully",
-                expiresIn = 600 // 10 minutes in seconds
+                message = _hostEnvironment.IsDevelopment()
+                    ? "MFA code regenerated. SMTP delivery is unavailable, so use the development code shown in the UI."
+                    : "MFA code resent successfully",
+                expiresIn = 600, // 10 minutes in seconds
+                devTestCode = _hostEnvironment.IsDevelopment() ? newCode : null
             });
         }
         catch (Exception ex)
