@@ -178,6 +178,7 @@ builder.Services.AddScoped<IAdminService, AdminService>();
 builder.Services.AddScoped<IAuthService, AuthService>();
 builder.Services.AddScoped<IMFAService, MFAService>();
 builder.Services.AddScoped<ISSOService, SSOService>();
+builder.Services.AddHostedService<ComplianceDocumentExpiryReminderService>();
 builder.Services.Configure<ChatbotOptions>(builder.Configuration.GetSection("Chatbot"));
 builder.Services.AddSingleton<IChatbotService, ChatbotService>();
 builder.Services.AddHttpClient();

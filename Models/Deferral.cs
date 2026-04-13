@@ -105,6 +105,7 @@ public class DeferralCommentEntry
     public DeferralCommentAuthor? Author { get; set; }
     public string? AuthorName { get; set; }
     public string? AuthorRole { get; set; }
+    public bool IsSystemComment { get; set; }
 }
 
 public class DeferralCommentAuthor

@@ -325,6 +325,7 @@ public class DeferralController : ControllerBase
                     CreatedAt = c.CreatedAt ?? DateTime.UtcNow,
                     AuthorName = c.AuthorName ?? c.Author?.Name,
                     AuthorRole = c.AuthorRole ?? c.Author?.Role,
+                    IsSystemComment = c.IsSystemComment,
                     Author = new DeferralCommentAuthor
                     {
                         Name = c.Author?.Name ?? c.AuthorName,
@@ -431,6 +432,13 @@ public class DeferralController : ControllerBase
                 });
             }
 
+            var firstApproverRequest = request.Approvers.FirstOrDefault();
+            var firstApproverId = firstApproverRequest?.UserId ?? firstApproverRequest?.User;
+            AddDeferralNotification(
+                firstApproverId,
+                $"Deferral {deferral.DeferralNumber} has been submitted and is awaiting your approval."
+            );
+
             await _context.SaveChangesAsync();
 
             var attemptedRecipients = 0;
@@ -449,9 +457,6 @@ public class DeferralController : ControllerBase
                     recipientDirectory[rmUser.Email] =
                         (string.IsNullOrWhiteSpace(rmUser.Name) ? "RM" : rmUser.Name, "Relationship Manager");
                 }
-
-                var firstApproverRequest = request.Approvers.FirstOrDefault();
-                var firstApproverId = firstApproverRequest?.UserId ?? firstApproverRequest?.User;
 
                 if (firstApproverId.HasValue)
                 {
@@ -1282,6 +1287,7 @@ public class DeferralController : ControllerBase
                     CreatedAt = DateTime.UtcNow,
                     AuthorName = actorName,
                     AuthorRole = actorRole,
+                    IsSystemComment = false,
                     Author = new DeferralCommentAuthor
                     {
                         Name = actorName,
@@ -1771,6 +1777,7 @@ public class DeferralController : ControllerBase
                     CreatedAt = DateTime.UtcNow,
                     AuthorName = approverName,
                     AuthorRole = approverRole,
+                    IsSystemComment = false,
                     Author = new DeferralCommentAuthor
                     {
                         Name = approverName,
@@ -1797,6 +1804,36 @@ public class DeferralController : ControllerBase
                 deferral.Status = DeferralStatus.Pending;
             }
 
+            var currentApproverName = string.IsNullOrWhiteSpace(currentApprover?.Name)
+                ? currentApprover?.User?.Name ?? "Approver"
+                : currentApprover.Name;
+            var workflowRecipients = await GetDeferralWorkflowRecipientsAsync(deferral);
+            if (hasNextApprover)
+            {
+                var nextApproverName = string.IsNullOrWhiteSpace(nextApprover?.Name)
+                    ? nextApprover?.User?.Name ?? "the next approver"
+                    : nextApprover.Name;
+                AddDeferralNotification(
+                    deferral.CreatedById,
+                    $"Deferral {deferral.DeferralNumber} was approved by {currentApproverName} and moved to {nextApproverName} for review."
+                );
+                AddDeferralNotification(
+                    nextApprover?.UserId,
+                    $"Deferral {deferral.DeferralNumber} is now awaiting your approval."
+                );
+            }
+            else
+            {
+                AddDeferralNotification(
+                    deferral.CreatedById,
+                    $"Deferral {deferral.DeferralNumber} was approved by {currentApproverName} and is now awaiting creator approval."
+                );
+                AddDeferralNotification(
+                    workflowRecipients.CreatorUserId,
+                    $"Deferral {deferral.DeferralNumber} is now awaiting your approval."
+                );
+            }
+
             await _context.SaveChangesAsync();
 
             var approvalEmailAttempted = false;
@@ -1806,14 +1843,14 @@ public class DeferralController : ControllerBase
 
             try
             {
-                var approverEmail = currentApprover.User?.Email;
+                var approverEmail = currentApprover?.User?.Email;
                 if (!string.IsNullOrWhiteSpace(approverEmail))
                 {
                     approvalEmailAttempted = true;
 
                     var approverName =
-                        currentApprover.Name
-                        ?? currentApprover.User?.Name
+                        currentApprover?.Name
+                        ?? currentApprover?.User?.Name
                         ?? "Approver";
 
                     var nextApproverName =
@@ -1970,6 +2007,7 @@ public class DeferralController : ControllerBase
                     CreatedAt = DateTime.UtcNow,
                     AuthorName = User.FindFirst(ClaimTypes.Name)?.Value,
                     AuthorRole = userRole,
+                    IsSystemComment = false,
                     Author = new DeferralCommentAuthor
                     {
                         Name = User.FindFirst(ClaimTypes.Name)?.Value,
@@ -1988,6 +2026,16 @@ public class DeferralController : ControllerBase
                     deferral.ReworkComments = SerializeDeferralCommentStore(store);
                 }
             }
+
+            var workflowRecipients = await GetDeferralWorkflowRecipientsAsync(deferral);
+            AddDeferralNotification(
+                deferral.CreatedById,
+                $"Deferral {deferral.DeferralNumber} was approved by creator and is awaiting checker review."
+            );
+            AddDeferralNotification(
+                workflowRecipients.CheckerUserId,
+                $"Deferral {deferral.DeferralNumber} is now awaiting your approval."
+            );
 
             await _context.SaveChangesAsync();
             HydrateDeferralComments(deferral);
@@ -2074,6 +2122,7 @@ public class DeferralController : ControllerBase
                     CreatedAt = DateTime.UtcNow,
                     AuthorName = User.FindFirst(ClaimTypes.Name)?.Value,
                     AuthorRole = userRole,
+                    IsSystemComment = false,
                     Author = new DeferralCommentAuthor
                     {
                         Name = User.FindFirst(ClaimTypes.Name)?.Value,
@@ -2092,6 +2141,16 @@ public class DeferralController : ControllerBase
                     deferral.ReworkComments = SerializeDeferralCommentStore(store);
                 }
             }
+
+            var workflowRecipients = await GetDeferralWorkflowRecipientsAsync(deferral);
+            AddDeferralNotification(
+                deferral.CreatedById,
+                $"Deferral {deferral.DeferralNumber} received final checker approval and is now approved."
+            );
+            AddDeferralNotification(
+                workflowRecipients.CreatorUserId,
+                $"Deferral {deferral.DeferralNumber} received final checker approval and is now approved."
+            );
 
             await _context.SaveChangesAsync();
             HydrateDeferralComments(deferral);
@@ -2238,6 +2297,7 @@ public class DeferralController : ControllerBase
                 CreatedAt = request.CreatedAt ?? DateTime.UtcNow,
                 AuthorName = request.AuthorName ?? request.Author?.Name,
                 AuthorRole = request.AuthorRole ?? request.Author?.Role,
+                IsSystemComment = false,
                 Author = new DeferralCommentAuthor
                 {
                     Name = request.Author?.Name ?? request.AuthorName,
@@ -2440,6 +2500,28 @@ public class DeferralController : ControllerBase
                 }
             }
 
+            var store = ParseDeferralCommentStore(deferral.ReworkComments);
+            store.Comments ??= new List<DeferralCommentEntry>();
+            store.Comments.Add(new DeferralCommentEntry
+            {
+                Text = request.Reason.Trim(),
+                CreatedAt = DateTime.UtcNow,
+                AuthorName = rejectingApproverName,
+                AuthorRole = rejectingApprover?.Role ?? rejectingApprover?.User?.Role.ToString() ?? "Approver",
+                IsSystemComment = false,
+                Author = new DeferralCommentAuthor
+                {
+                    Name = rejectingApproverName,
+                    Role = rejectingApprover?.Role ?? rejectingApprover?.User?.Role.ToString() ?? "Approver",
+                }
+            });
+            deferral.ReworkComments = SerializeDeferralCommentStore(store);
+
+            AddDeferralNotification(
+                deferral.CreatedById,
+                $"Deferral {deferral.DeferralNumber} was rejected by {rejectingApproverName}."
+            );
+
             await _context.SaveChangesAsync();
 
             var rmEmailAttempted = false;
@@ -2601,6 +2683,7 @@ public class DeferralController : ControllerBase
                 CreatedAt = DateTime.UtcNow,
                 AuthorName = returningApproverName,
                 AuthorRole = commentAuthorRole,
+                IsSystemComment = false,
                 Author = new DeferralCommentAuthor
                 {
                     Name = returningApproverName,
@@ -2609,6 +2692,11 @@ public class DeferralController : ControllerBase
             });
 
             deferral.ReworkComments = SerializeDeferralCommentStore(store);
+
+            AddDeferralNotification(
+                deferral.CreatedById,
+                $"Deferral {deferral.DeferralNumber} was returned for rework by {returningApproverName}."
+            );
 
             await _context.SaveChangesAsync();
 
@@ -2723,6 +2811,7 @@ public class DeferralController : ControllerBase
                     CreatedAt = DateTime.UtcNow,
                     AuthorName = actorName,
                     AuthorRole = userRole,
+                    IsSystemComment = false,
                     Author = new DeferralCommentAuthor
                     {
                         Name = actorName,
@@ -2742,6 +2831,7 @@ public class DeferralController : ControllerBase
                         CreatedAt = DateTime.UtcNow,
                         AuthorName = actorName,
                         AuthorRole = userRole,
+                        IsSystemComment = false,
                         Author = new DeferralCommentAuthor
                         {
                             Name = actorName,
@@ -2779,6 +2869,7 @@ public class DeferralController : ControllerBase
                         CreatedAt = DateTime.UtcNow,
                         AuthorName = actorName,
                         AuthorRole = userRole,
+                        IsSystemComment = false,
                         Author = new DeferralCommentAuthor
                         {
                             Name = actorName,
@@ -2789,6 +2880,18 @@ public class DeferralController : ControllerBase
             }
 
             deferral.ReworkComments = SerializeDeferralCommentStore(store);
+
+            var workflowRecipients = await GetDeferralWorkflowRecipientsAsync(deferral);
+            AddDeferralNotification(
+                deferral.CreatedById,
+                isExistingPendingCloseRequest
+                    ? $"Close request for deferral {deferral.DeferralNumber} was updated."
+                    : $"Close request for deferral {deferral.DeferralNumber} was submitted."
+            );
+            AddDeferralNotification(
+                workflowRecipients.CreatorUserId,
+                $"Close request for deferral {deferral.DeferralNumber} is now awaiting your approval."
+            );
 
             await _context.SaveChangesAsync();
             HydrateDeferralComments(deferral);
@@ -2933,6 +3036,7 @@ public class DeferralController : ControllerBase
                     CreatedAt = DateTime.UtcNow,
                     AuthorName = actorName,
                     AuthorRole = userRole,
+                    IsSystemComment = false,
                     Author = new DeferralCommentAuthor
                     {
                         Name = actorName,
@@ -2942,6 +3046,21 @@ public class DeferralController : ControllerBase
             }
 
             deferral.ReworkComments = SerializeDeferralCommentStore(store);
+
+            var workflowRecipients = await GetDeferralWorkflowRecipientsAsync(deferral);
+            AddDeferralNotification(
+                deferral.CreatedById,
+                deferral.Status == DeferralStatus.CloseRequestedCreatorApproved
+                    ? $"Close request for deferral {deferral.DeferralNumber} was approved by creator and sent to checker."
+                    : $"Creator review for close request on deferral {deferral.DeferralNumber} was saved."
+            );
+            if (deferral.Status == DeferralStatus.CloseRequestedCreatorApproved)
+            {
+                AddDeferralNotification(
+                    workflowRecipients.CheckerUserId,
+                    $"Close request for deferral {deferral.DeferralNumber} is now awaiting your approval."
+                );
+            }
 
             await _context.SaveChangesAsync();
             HydrateDeferralComments(deferral);
@@ -3039,6 +3158,7 @@ public class DeferralController : ControllerBase
                     CreatedAt = DateTime.UtcNow,
                     AuthorName = actorName,
                     AuthorRole = userRole,
+                    IsSystemComment = false,
                     Author = new DeferralCommentAuthor
                     {
                         Name = actorName,
@@ -3048,6 +3168,16 @@ public class DeferralController : ControllerBase
             }
 
             deferral.ReworkComments = SerializeDeferralCommentStore(store);
+
+            var workflowRecipients = await GetDeferralWorkflowRecipientsAsync(deferral);
+            AddDeferralNotification(
+                deferral.CreatedById,
+                $"Close request for deferral {deferral.DeferralNumber} was approved by checker and the deferral is now closed."
+            );
+            AddDeferralNotification(
+                workflowRecipients.CreatorUserId,
+                $"Close request for deferral {deferral.DeferralNumber} was approved by checker and the deferral is now closed."
+            );
 
             await _context.SaveChangesAsync();
             HydrateDeferralComments(deferral);
@@ -3184,9 +3314,15 @@ public class DeferralController : ControllerBase
                 CreatedAt = DateTime.UtcNow,
                 AuthorName = actorName,
                 AuthorRole = "RM",
+                IsSystemComment = false,
                 Author = new DeferralCommentAuthor { Name = actorName, Role = "RM" }
             });
             deferral.ReworkComments = SerializeDeferralCommentStore(store);
+
+            AddDeferralNotification(
+                deferral.CreatedById,
+                $"Deferral {deferral.DeferralNumber} was withdrawn by RM."
+            );
 
             await _context.SaveChangesAsync();
 
@@ -3598,6 +3734,7 @@ public class DeferralController : ControllerBase
             CreatedAt = DateTime.UtcNow,
             AuthorName = actorName,
             AuthorRole = actorRole,
+            IsSystemComment = true,
             Author = new DeferralCommentAuthor
             {
                 Name = actorName,
@@ -3954,6 +4091,7 @@ public class DeferralController : ControllerBase
                     CreatedAt = deferral.UpdatedAt,
                     AuthorName = roleLabel,
                     AuthorRole = roleLabel,
+                    IsSystemComment = false,
                     Author = new DeferralCommentAuthor
                     {
                         Name = roleLabel,
@@ -4081,6 +4219,67 @@ public class DeferralController : ControllerBase
             extension.SelectedDocuments = new List<SelectedDocumentData>();
         }
     }
+
+    private void AddDeferralNotification(Guid? userId, string message)
+    {
+        if (!userId.HasValue || string.IsNullOrWhiteSpace(message))
+        {
+            return;
+        }
+
+        _context.Notifications.Add(new Notification
+        {
+            Id = Guid.NewGuid(),
+            UserId = userId.Value,
+            Message = message,
+            Read = false,
+            CreatedAt = DateTime.UtcNow,
+            UpdatedAt = DateTime.UtcNow,
+        });
+    }
+
+    private async Task<DeferralWorkflowRecipients> GetDeferralWorkflowRecipientsAsync(Deferral deferral)
+    {
+        var recipients = new DeferralWorkflowRecipients
+        {
+            RmUserId = deferral.CreatedById,
+        };
+
+        var dclNumber = deferral.DclNumber?.Trim();
+        if (string.IsNullOrWhiteSpace(dclNumber))
+        {
+            return recipients;
+        }
+
+        var checklistParticipants = await _context.Checklists
+            .AsNoTracking()
+            .Where(c => c.DclNo == dclNumber)
+            .Select(c => new
+            {
+                c.CreatedById,
+                c.AssignedToCoCheckerId,
+                c.AssignedToRMId,
+            })
+            .FirstOrDefaultAsync();
+
+        if (checklistParticipants == null)
+        {
+            return recipients;
+        }
+
+        recipients.CreatorUserId = checklistParticipants.CreatedById;
+        recipients.CheckerUserId = checklistParticipants.AssignedToCoCheckerId;
+        recipients.RmUserId ??= checklistParticipants.AssignedToRMId;
+
+        return recipients;
+    }
+
+    private sealed class DeferralWorkflowRecipients
+    {
+        public Guid? CreatorUserId { get; set; }
+        public Guid? CheckerUserId { get; set; }
+        public Guid? RmUserId { get; set; }
+    }
 }
 
 // ============================================
@@ -4170,6 +4369,7 @@ public class DeferralCommentRequest
     public DateTime? CreatedAt { get; set; }
     public string? AuthorName { get; set; }
     public string? AuthorRole { get; set; }
+    public bool IsSystemComment { get; set; }
     public DeferralCommentAuthorRequest? Author { get; set; }
 }
 

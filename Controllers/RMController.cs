@@ -119,6 +119,7 @@ public class RMController : ControllerBase
                                 fileUrl = d.FileUrl,
                                 comment = d.Comment,
                                 deferralNumber = d.DeferralNumber,
+                                expiryDate = d.ExpiryDate,
                                 uploadedAt = BuildDocumentUploadedAt(d, upload, c.AssignedToRM),
                                 uploadedBy = BuildDocumentUploader(upload, d, c.AssignedToRM),
                                 uploadedByRole = BuildDocumentUploaderRole(upload, d, c.AssignedToRM)
@@ -356,6 +357,8 @@ public class RMController : ControllerBase
                3. Move checklist to Co-Creator
             =========================== */
             checklist.Status = ChecklistStatus.CoCreatorReview;
+                checklist.LockedByUserId = null;
+                checklist.LockedByUser = null;
             checklist.UpdatedAt = DateTime.UtcNow; // Mark checklist as modified
 
             // Add log entry
@@ -431,6 +434,9 @@ public class RMController : ControllerBase
                     id = checklist.Id,
                     dclNo = checklist.DclNo,
                     status = checklist.Status.ToString(),
+                    lockedByUserId = checklist.LockedByUserId,
+                    lockedByUserName = (string?)null,
+                    lockedBy = (object?)null,
                     createdBy = checklist.CreatedBy != null ? new
                     {
                         id = checklist.CreatedBy.Id,
@@ -505,6 +511,7 @@ public class RMController : ControllerBase
                             comment = d.Comment,
                             deferralReason = d.DeferralReason,
                             deferralNumber = d.DeferralNumber,
+                            expiryDate = d.ExpiryDate,
                             rmStatus = d.RmStatus.ToString().ToLower(),
                             uploadedAt = BuildDocumentUploadedAt(d, upload, checklist.AssignedToRM),
                             uploadedBy = BuildDocumentUploader(upload, d, checklist.AssignedToRM),

@@ -212,6 +212,9 @@ public class DocumentUpdateInSubmitDto
 
     [JsonPropertyName("deferralNumber")]
     public string? DeferralNumber { get; set; }
+
+    [JsonPropertyName("expiryDate")]
+    public DateTime? ExpiryDate { get; set; }
 }
 
 public class RmDocumentUpdateDto

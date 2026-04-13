@@ -433,6 +433,7 @@ public class CoCreatorController : ControllerBase
                             Comment = docDto.Comment,
                             DeferralReason = docDto.DeferralReason,
                             DeferralNumber = docDto.DeferralNumber,
+                            ExpiryDate = docDto.ExpiryDate,
                             CategoryId = category.Id,
                             CreatedAt = DateTime.UtcNow,
                             UpdatedAt = DateTime.UtcNow
@@ -526,7 +527,8 @@ public class CoCreatorController : ControllerBase
                             fileUrl = d.FileUrl,
                             comment = d.Comment,
                             checkerComment = d.CheckerComment,
-                            deferralNumber = d.DeferralNumber
+                            deferralNumber = d.DeferralNumber,
+                            expiryDate = d.ExpiryDate
                         }).ToList()
                     }).ToList(),
                     createdAt = createdChecklist.CreatedAt,
@@ -598,6 +600,7 @@ public class CoCreatorController : ControllerBase
                                 checkerComment = d.CheckerComment,
                                 deferralNumber = d.DeferralNumber,
                                 deferralNo = d.DeferralNumber,
+                                expiryDate = d.ExpiryDate,
                                 createdAt = d.CreatedAt,
                                 updatedAt = d.UpdatedAt,
                                 uploadedAt = BuildDocumentUploadedAt(d, upload, c.AssignedToRM),
@@ -808,6 +811,7 @@ public class CoCreatorController : ControllerBase
                         creatorStatus = d.CreatorStatus.HasValue ? d.CreatorStatus.Value.ToString().ToLowerInvariant() : null,
                         checkerStatus = d.CheckerStatus.ToString().ToLower(),
                         rmStatus = d.RmStatus.ToString().ToLower(),
+                        expiryDate = d.ExpiryDate,
                         fileUrl = d.FileUrl,
                         comment = d.Comment,
                         checkerComment = d.CheckerComment,
@@ -1116,6 +1120,7 @@ public class CoCreatorController : ControllerBase
                                 fileUrl = d.FileUrl,
                                 comment = d.Comment,
                                 deferralNumber = d.DeferralNumber,
+                                expiryDate = d.ExpiryDate,
                                 createdAt = d.CreatedAt,
                                 updatedAt = d.UpdatedAt,
                                 uploadedAt = BuildDocumentUploadedAt(d, upload, c.AssignedToRM),
@@ -1389,6 +1394,7 @@ public class CoCreatorController : ControllerBase
                         existingDoc.Comment = docFromRequest.Comment ?? existingDoc.Comment;
                         existingDoc.FileUrl = docFromRequest.FileUrl ?? existingDoc.FileUrl;
                         existingDoc.DeferralReason = docFromRequest.DeferralReason ?? existingDoc.DeferralReason;
+                        existingDoc.ExpiryDate = docFromRequest.ExpiryDate;
 
                         if (!string.IsNullOrWhiteSpace(docFromRequest.DeferralNo))
                         {
@@ -1667,6 +1673,7 @@ public class CoCreatorController : ControllerBase
                                 comment = d.Comment,
                                 deferralNumber = d.DeferralNumber,
                                 deferralNo = d.DeferralNumber,
+                                expiryDate = d.ExpiryDate,
                                 createdAt = d.CreatedAt,
                                 updatedAt = d.UpdatedAt,
                                 uploadedAt = BuildDocumentUploadedAt(d, upload, updatedChecklist.AssignedToRM),
@@ -1983,6 +1990,8 @@ public class CoCreatorController : ControllerBase
 
                         if (!string.IsNullOrEmpty(docUpdate.DeferralReason))
                             doc.DeferralReason = docUpdate.DeferralReason;
+
+                        doc.ExpiryDate = docUpdate.ExpiryDate;
 
                         doc.UpdatedAt = DateTime.UtcNow;
 
@@ -3016,6 +3025,7 @@ public class DocumentDto
     public string? DeferralReason { get; set; }
     public string? DeferralNumber { get; set; }
     public string? DeferralNo { get; set; }
+    public DateTime? ExpiryDate { get; set; }
     public List<DocumentDto>? DocList { get; set; }
 }
 
@@ -3044,6 +3054,7 @@ public class DocumentCreateDto
     public string? Comment { get; set; }
     public string? DeferralReason { get; set; }
     public string? DeferralNumber { get; set; }
+    public DateTime? ExpiryDate { get; set; }
 }
 
 public class UpdateChecklistRequest

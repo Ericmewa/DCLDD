@@ -164,6 +164,7 @@ public class CheckerController : ControllerBase
                                 comment = d.Comment,
                                 deferralNumber = d.DeferralNumber,
                                 deferralNo = d.DeferralNumber,
+                                expiryDate = d.ExpiryDate,
                                 uploadedAt = BuildDocumentUploadedAt(d, upload, c.AssignedToRM),
                                 uploadedBy = BuildDocumentUploader(upload, d, c.AssignedToRM),
                                 uploadedByRole = BuildDocumentUploaderRole(upload, d, c.AssignedToRM)
@@ -346,6 +347,7 @@ public class CheckerController : ControllerBase
                             checkerComment = d.CheckerComment,
                             deferralNumber = d.DeferralNumber,
                             deferralNo = d.DeferralNumber,
+                            expiryDate = d.ExpiryDate,
                             uploadedAt = BuildDocumentUploadedAt(d, upload, dcl.AssignedToRM),
                             uploadedBy = BuildDocumentUploader(upload, d, dcl.AssignedToRM),
                             uploadedByRole = BuildDocumentUploaderRole(upload, d, dcl.AssignedToRM),
@@ -874,7 +876,8 @@ public class CheckerController : ControllerBase
                             rmStatus = d.RmStatus.ToString().ToLower(),
                             checkerComment = d.CheckerComment,
                             deferralNumber = d.DeferralNumber,
-                            deferralNo = d.DeferralNumber
+                            deferralNo = d.DeferralNumber,
+                            expiryDate = d.ExpiryDate
                         }).ToList()
                     }).ToList()
                 } : null
