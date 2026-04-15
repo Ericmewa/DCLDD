@@ -1869,6 +1869,12 @@ public class DeferralController : ControllerBase
                         "⚠️ Deferral approved but failed to send approval confirmation email for {DeferralNumber}",
                         deferral.DeferralNumber);
                 }
+                else
+                {
+                    _logger.LogWarning(
+                        "⚠️ Deferral approved but approval confirmation email was skipped for {DeferralNumber}: current approver email is missing",
+                        deferral.DeferralNumber);
+                }
             }
             catch (Exception emailEx)
             {
@@ -1902,6 +1908,12 @@ public class DeferralController : ControllerBase
                                 deferral.DaysSought,
                                 nextApproverRole),
                             "⚠️ Deferral approved but failed to notify next approver for {DeferralNumber}",
+                            deferral.DeferralNumber);
+                    }
+                    else
+                    {
+                        _logger.LogWarning(
+                            "⚠️ Deferral approved but next approver email was skipped for {DeferralNumber}: next approver email is missing",
                             deferral.DeferralNumber);
                     }
                 }

@@ -30,6 +30,26 @@ public class CoCreatorController : ControllerBase
         _emailService = emailService;
         _environment = environment;
     }
+
+    private async Task<User?> GetLeastBusyAvailableCoCheckerAsync()
+    {
+        return await _context.Users
+            .Where(u => u.Role == UserRole.CoChecker && u.Active && !u.IsArchived)
+            .Select(u => new
+            {
+                User = u,
+                ActiveReviewCount = _context.Checklists.Count(c =>
+                    c.AssignedToCoCheckerId == u.Id &&
+                    c.Status == ChecklistStatus.CoCheckerReview)
+            })
+            .OrderBy(x => x.ActiveReviewCount)
+            .ThenByDescending(x => x.User.IsOnline)
+            .ThenByDescending(x => x.User.LastSeen)
+            .ThenBy(x => x.User.Name)
+            .Select(x => x.User)
+            .FirstOrDefaultAsync();
+    }
+
     [HttpGet("{id}/draft")]
 
     public async Task<IActionResult> GetChecklistDraft(Guid id)
@@ -556,6 +576,7 @@ public class CoCreatorController : ControllerBase
                 .Include(c => c.LockedByUser)
                 .Include(c => c.Documents)
                     .ThenInclude(dc => dc.DocList)
+                .Include(c => c.Logs)
                 .Include(c => c.SupportingDocs)
                     .ThenInclude(sd => sd.UploadedBy)
                 .OrderByDescending(c => c.CreatedAt)
@@ -620,6 +641,14 @@ public class CoCreatorController : ControllerBase
                         uploadedBy = sd.UploadedBy != null ? new { id = sd.UploadedBy.Id, name = sd.UploadedBy.Name } : null,
                         uploadedByRole = sd.UploadedByRole
                     }).ToList(),
+                    logs = c.Logs
+                        .OrderBy(l => l.Timestamp)
+                        .Select(l => new
+                        {
+                            id = l.Id,
+                            message = l.Message,
+                            timestamp = l.Timestamp
+                        }).ToList(),
                     createdAt = c.CreatedAt,
                     updatedAt = c.UpdatedAt
                 })
@@ -1461,10 +1490,8 @@ public class CoCreatorController : ControllerBase
             }
             else
             {
-                // Find least busy Co-Checker (only if never assigned before)
-                var leastBusyChecker = await _context.Users
-                    .Where(u => u.Role == UserRole.CoChecker)
-                    .FirstOrDefaultAsync();
+                // Find least busy active Co-Checker (only if never assigned before)
+                var leastBusyChecker = await GetLeastBusyAvailableCoCheckerAsync();
 
                 if (leastBusyChecker == null)
                 {
@@ -2056,25 +2083,38 @@ public class CoCreatorController : ControllerBase
 
             await _context.SaveChangesAsync();
 
+            var rmEmailAttempted = false;
+            var rmEmailSent = false;
+            string? rmEmailReason = null;
+
             try
             {
                 if (checklist.AssignedToRM != null && !string.IsNullOrWhiteSpace(checklist.AssignedToRM.Email))
                 {
+                    rmEmailAttempted = true;
                     var submittedByName = User.FindFirst("name")?.Value ?? User.Identity?.Name ?? "Co-Creator";
-                    var emailSent = await _emailService.SendDclSubmittedToRmAsync(
+                    rmEmailSent = await _emailService.SendDclSubmittedToRmAsync(
                         checklist.AssignedToRM.Email,
                         checklist.AssignedToRM.Name,
                         checklist.DclNo,
                         submittedByName);
 
-                    if (!emailSent)
+                    if (!rmEmailSent)
                     {
                         _logger.LogWarning("⚠️ Checklist submitted to RM but email service reported no delivery for {DclNo}", checklist.DclNo);
                     }
                 }
+                else
+                {
+                    rmEmailReason = checklist.AssignedToRM == null
+                        ? "Assigned RM was not loaded for this checklist"
+                        : "Assigned RM has no email address";
+                    _logger.LogWarning("⚠️ Checklist submitted to RM but email was skipped for {DclNo}: {Reason}", checklist.DclNo, rmEmailReason);
+                }
             }
             catch (Exception emailEx)
             {
+                rmEmailReason = emailEx.Message;
                 _logger.LogWarning(emailEx, "⚠️ Checklist submitted to RM but email delivery failed for {DclNo}", checklist.DclNo);
             }
 
@@ -2106,6 +2146,13 @@ public class CoCreatorController : ControllerBase
                     name = updatedChecklist.AssignedToRM.Name,
                     email = updatedChecklist.AssignedToRM.Email
                 } : null,
+                emailNotification = new
+                {
+                    attempted = rmEmailAttempted,
+                    sent = rmEmailSent,
+                    skipped = !rmEmailAttempted,
+                    reason = rmEmailReason
+                },
                 documentsCount = updatedChecklist.Documents?.Count ?? 0,
                 updatedAt = updatedChecklist.UpdatedAt
             });
@@ -2159,6 +2206,24 @@ public class CoCreatorController : ControllerBase
                 return lockConflict;
             }
 
+            if (!checklist.AssignedToCoCheckerId.HasValue)
+            {
+                var leastBusyChecker = await GetLeastBusyAvailableCoCheckerAsync();
+                if (leastBusyChecker == null)
+                {
+                    return BadRequest(new { message = "No available Co-Checker found" });
+                }
+
+                checklist.AssignedToCoCheckerId = leastBusyChecker.Id;
+                checklist.AssignedToCoChecker = leastBusyChecker;
+                _logger.LogInformation(
+                    "✅ Auto-assigned checklist {ChecklistId} ({DclNo}) to least busy Co-Checker {CheckerId} ({CheckerName})",
+                    checklist.Id,
+                    checklist.DclNo,
+                    leastBusyChecker.Id,
+                    leastBusyChecker.Name);
+            }
+
             checklist.Status = ChecklistStatus.CoCheckerReview;
             checklist.LockedByUserId = null;
             checklist.UpdatedAt = DateTime.UtcNow;
@@ -2190,25 +2255,38 @@ public class CoCreatorController : ControllerBase
 
             await _context.SaveChangesAsync();
 
+            var coCheckerEmailAttempted = false;
+            var coCheckerEmailSent = false;
+            string? coCheckerEmailReason = null;
+
             try
             {
                 if (checklist.AssignedToCoChecker != null && !string.IsNullOrWhiteSpace(checklist.AssignedToCoChecker.Email))
                 {
+                    coCheckerEmailAttempted = true;
                     var submittedByName = User.FindFirst("name")?.Value ?? User.Identity?.Name ?? "Co-Creator";
-                    var emailSent = await _emailService.SendDclSubmittedToCoCheckerAsync(
+                    coCheckerEmailSent = await _emailService.SendDclSubmittedToCoCheckerAsync(
                         checklist.AssignedToCoChecker.Email,
                         checklist.AssignedToCoChecker.Name,
                         checklist.DclNo,
                         submittedByName);
 
-                    if (!emailSent)
+                    if (!coCheckerEmailSent)
                     {
                         _logger.LogWarning("⚠️ Checklist submitted to Co-Checker but email service reported no delivery for {DclNo}", checklist.DclNo);
                     }
                 }
+                else
+                {
+                    coCheckerEmailReason = checklist.AssignedToCoChecker == null
+                        ? "Assigned Co-Checker was not loaded for this checklist"
+                        : "Assigned Co-Checker has no email address";
+                    _logger.LogWarning("⚠️ Checklist submitted to Co-Checker but email was skipped for {DclNo}: {Reason}", checklist.DclNo, coCheckerEmailReason);
+                }
             }
             catch (Exception emailEx)
             {
+                coCheckerEmailReason = emailEx.Message;
                 _logger.LogWarning(emailEx, "⚠️ Checklist submitted to Co-Checker but email delivery failed for {DclNo}", checklist.DclNo);
             }
 
@@ -2239,6 +2317,13 @@ public class CoCreatorController : ControllerBase
                     name = updatedChecklist.AssignedToCoChecker.Name,
                     email = updatedChecklist.AssignedToCoChecker.Email
                 } : null,
+                emailNotification = new
+                {
+                    attempted = coCheckerEmailAttempted,
+                    sent = coCheckerEmailSent,
+                    skipped = !coCheckerEmailAttempted,
+                    reason = coCheckerEmailReason
+                },
                 documentsCount = updatedChecklist.Documents?.Count ?? 0,
                 updatedAt = updatedChecklist.UpdatedAt
             });

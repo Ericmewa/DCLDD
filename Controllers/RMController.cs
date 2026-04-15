@@ -402,25 +402,38 @@ public class RMController : ControllerBase
 
             await _context.SaveChangesAsync();
 
+            var coCreatorEmailAttempted = false;
+            var coCreatorEmailSent = false;
+            string? coCreatorEmailReason = null;
+
             try
             {
                 if (checklist.CreatedBy != null && !string.IsNullOrWhiteSpace(checklist.CreatedBy.Email))
                 {
+                    coCreatorEmailAttempted = true;
                     var submittedByName = User.FindFirst("name")?.Value ?? User.Identity?.Name ?? "RM";
-                    var emailSent = await _emailService.SendDclReturnedToCoCreatorAsync(
+                    coCreatorEmailSent = await _emailService.SendDclReturnedToCoCreatorAsync(
                         checklist.CreatedBy.Email,
                         checklist.CreatedBy.Name,
                         checklist.DclNo,
                         submittedByName);
 
-                    if (!emailSent)
+                    if (!coCreatorEmailSent)
                     {
                         _logger.LogWarning("⚠️ RM submitted checklist back to Co-Creator but email service reported no delivery for {DclNo}", checklist.DclNo);
                     }
                 }
+                else
+                {
+                    coCreatorEmailReason = checklist.CreatedBy == null
+                        ? "Checklist creator was not loaded for this checklist"
+                        : "Checklist creator has no email address";
+                    _logger.LogWarning("⚠️ RM submitted checklist back to Co-Creator but email was skipped for {DclNo}: {Reason}", checklist.DclNo, coCreatorEmailReason);
+                }
             }
             catch (Exception emailEx)
             {
+                coCreatorEmailReason = emailEx.Message;
                 _logger.LogWarning(emailEx, "⚠️ RM submitted checklist back to Co-Creator but email delivery failed for {DclNo}", checklist.DclNo);
             }
 
@@ -443,6 +456,13 @@ public class RMController : ControllerBase
                         name = checklist.CreatedBy.Name,
                         email = checklist.CreatedBy.Email
                     } : null,
+                    emailNotification = new
+                    {
+                        attempted = coCreatorEmailAttempted,
+                        sent = coCreatorEmailSent,
+                        skipped = !coCreatorEmailAttempted,
+                        reason = coCreatorEmailReason
+                    },
                     updatedAt = checklist.UpdatedAt
                 }
             });
