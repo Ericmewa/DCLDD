@@ -21,6 +21,7 @@ public class AuthController : ControllerBase
     private readonly IMFAService _mfaService;
     private readonly ISSOService _ssoService;
     private readonly IEmailService _emailService;
+    private readonly UserSessionService _userSessionService;
     private readonly ILogger<AuthController> _logger;
 
     public AuthController(
@@ -30,6 +31,7 @@ public class AuthController : ControllerBase
         IMFAService mfaService,
         ISSOService ssoService,
         IEmailService emailService,
+        UserSessionService userSessionService,
         ILogger<AuthController> logger)
     {
         _context = context;
@@ -38,6 +40,7 @@ public class AuthController : ControllerBase
         _mfaService = mfaService;
         _ssoService = ssoService;
         _emailService = emailService;
+        _userSessionService = userSessionService;
         _logger = logger;
     }
 
@@ -311,13 +314,11 @@ public class AuthController : ControllerBase
                 return BadRequest(new { message = "User not found for this MFA session" });
             }
 
+            var now = DateTime.UtcNow;
+            _userSessionService.BeginSession(user, now);
+
             // Generate JWT token
             var token = _tokenGenerator.GenerateToken(user);
-
-            user.IsOnline = true;
-            user.LoginTime = DateTime.UtcNow;
-            user.LastSeen = DateTime.UtcNow;
-            user.UpdatedAt = DateTime.UtcNow;
 
             // Log successful login
             var log = new UserLog
@@ -328,7 +329,7 @@ public class AuthController : ControllerBase
                 TargetEmail = user.Email,
                 PerformedById = user.Id,
                 PerformedByEmail = user.Email,
-                Timestamp = DateTime.UtcNow
+                Timestamp = now
             };
             _context.UserLogs.Add(log);
 
@@ -713,12 +714,10 @@ public class AuthController : ControllerBase
                 return BadRequest(new { message = "User not found" });
             }
 
-            var token = _tokenGenerator.GenerateToken(user);
+            var now = DateTime.UtcNow;
+            _userSessionService.BeginSession(user, now);
 
-            user.IsOnline = true;
-            user.LoginTime = DateTime.UtcNow;
-            user.LastSeen = DateTime.UtcNow;
-            user.UpdatedAt = DateTime.UtcNow;
+            var token = _tokenGenerator.GenerateToken(user);
 
             await _context.SaveChangesAsync();
 
@@ -870,9 +869,8 @@ public class AuthController : ControllerBase
             if (user == null)
                 return NotFound(new { message = "User not found" });
 
-            user.IsOnline = false;
-            user.LastSeen = DateTime.UtcNow;
-            user.UpdatedAt = DateTime.UtcNow;
+            var now = DateTime.UtcNow;
+            _userSessionService.EndSession(user, now);
 
             // Immediate logout: record the action and return success.
             var userLog = new UserLog
@@ -883,7 +881,7 @@ public class AuthController : ControllerBase
                 TargetEmail = user.Email,
                 PerformedById = userId,
                 PerformedByEmail = user.Email,
-                Timestamp = DateTime.UtcNow
+                Timestamp = now
             };
             _context.UserLogs.Add(userLog);
 

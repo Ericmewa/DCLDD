@@ -41,6 +41,8 @@ public class User
 
     public DateTime? LoginTime { get; set; }
 
+    public string? ActiveSessionId { get; set; }
+
     public string? SocketIds { get; set; } // Stored as JSON or comma-separated
 
     public string? CustomerNumber { get; set; }

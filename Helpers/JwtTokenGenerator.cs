@@ -3,6 +3,7 @@ using System.Security.Claims;
 using System.Text;
 using Microsoft.IdentityModel.Tokens;
 using NCBA.DCL.Models;
+using NCBA.DCL.Services;
 
 namespace NCBA.DCL.Helpers;
 
@@ -30,10 +31,12 @@ public class JwtTokenGenerator
         {
             new Claim(JwtRegisteredClaimNames.Sub, user.Id.ToString()),
             new Claim(JwtRegisteredClaimNames.Email, user.Email),
+            new Claim(ClaimTypes.NameIdentifier, user.Id.ToString()),
             new Claim(ClaimTypes.Name, user.Name),
             new Claim(ClaimTypes.Role, user.Role.ToString()),
             new Claim("id", user.Id.ToString()),
             new Claim("role", user.Role.ToString()),
+            new Claim(UserSessionService.SessionIdClaimType, user.ActiveSessionId ?? string.Empty),
             new Claim(JwtRegisteredClaimNames.Jti, Guid.NewGuid().ToString())
         };
 

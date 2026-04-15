@@ -5,6 +5,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Net.Http.Headers;
+using System.Security.Claims;
 using Microsoft.Extensions.FileProviders;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.EntityFrameworkCore;
@@ -161,6 +162,68 @@ builder.Services.AddAuthentication(options =>
         ValidAudience = jwtAudience,
         IssuerSigningKey = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(jwtSecret))
     };
+
+    options.Events = new JwtBearerEvents
+    {
+        OnTokenValidated = async context =>
+        {
+            var principal = context.Principal;
+            var userIdClaim = principal?.FindFirst("id")?.Value
+                ?? principal?.FindFirst(ClaimTypes.NameIdentifier)?.Value
+                ?? principal?.FindFirst(System.IdentityModel.Tokens.Jwt.JwtRegisteredClaimNames.Sub)?.Value;
+            var sessionIdClaim = principal?.FindFirst(UserSessionService.SessionIdClaimType)?.Value;
+
+            if (!Guid.TryParse(userIdClaim, out var userId))
+            {
+                context.HttpContext.Items["SessionFailureCode"] = UserSessionService.SessionInvalidCode;
+                context.Fail(UserSessionService.SessionInvalidCode);
+                return;
+            }
+
+            var dbContext = context.HttpContext.RequestServices.GetRequiredService<ApplicationDbContext>();
+            var userSessionService = context.HttpContext.RequestServices.GetRequiredService<UserSessionService>();
+            var user = await dbContext.Users.FindAsync(userId);
+            var now = DateTime.UtcNow;
+            var failureCode = userSessionService.GetValidationFailureCode(user, sessionIdClaim, now);
+            if (failureCode == null)
+            {
+                return;
+            }
+
+            if (user != null && failureCode == UserSessionService.SessionExpiredCode)
+            {
+                userSessionService.EndSession(user, now);
+                await dbContext.SaveChangesAsync();
+            }
+
+            context.HttpContext.Items["SessionFailureCode"] = failureCode;
+            context.Fail(failureCode);
+        },
+        OnChallenge = async context =>
+        {
+            if (context.Response.HasStarted)
+            {
+                return;
+            }
+
+            var failureCode = context.HttpContext.Items["SessionFailureCode"]?.ToString();
+            if (string.IsNullOrWhiteSpace(failureCode))
+            {
+                failureCode = context.AuthenticateFailure?.Message;
+            }
+
+            var userSessionService = context.HttpContext.RequestServices.GetRequiredService<UserSessionService>();
+            context.HandleResponse();
+            context.Response.StatusCode = StatusCodes.Status401Unauthorized;
+            context.Response.ContentType = "application/json";
+
+            await context.Response.WriteAsync(JsonSerializer.Serialize(new
+            {
+                code = failureCode ?? UserSessionService.SessionInvalidCode,
+                message = userSessionService.GetUnauthorizedMessage(failureCode)
+            }));
+        }
+    };
 });
 
 builder.Services.AddAuthorization();
@@ -178,6 +241,7 @@ builder.Services.AddScoped<IAdminService, AdminService>();
 builder.Services.AddScoped<IAuthService, AuthService>();
 builder.Services.AddScoped<IMFAService, MFAService>();
 builder.Services.AddScoped<ISSOService, SSOService>();
+builder.Services.AddScoped<UserSessionService>();
 builder.Services.AddHostedService<ComplianceDocumentExpiryReminderService>();
 builder.Services.Configure<ChatbotOptions>(builder.Configuration.GetSection("Chatbot"));
 builder.Services.AddSingleton<IChatbotService, ChatbotService>();

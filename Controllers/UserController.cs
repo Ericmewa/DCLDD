@@ -20,13 +20,15 @@ public class UserController : ControllerBase
     private readonly ILogger<UserController> _logger;
     private readonly IAdminService _adminService;
     private readonly OnlineUserTracker _onlineUserTracker;
+    private readonly UserSessionService _userSessionService;
 
-    public UserController(ApplicationDbContext context, ILogger<UserController> logger, IAdminService adminService, OnlineUserTracker onlineUserTracker)
+    public UserController(ApplicationDbContext context, ILogger<UserController> logger, IAdminService adminService, OnlineUserTracker onlineUserTracker, UserSessionService userSessionService)
     {
         _context = context;
         _logger = logger;
         _adminService = adminService;
         _onlineUserTracker = onlineUserTracker;
+        _userSessionService = userSessionService;
     }
 
     // ============================
@@ -305,7 +307,7 @@ public class UserController : ControllerBase
     {
         try
         {
-            var threshold = DateTime.UtcNow.AddMinutes(-10);
+            var threshold = DateTime.UtcNow.AddMinutes(-15);
 
             var onlineUsers = await _context.Users
                 .Where(u => u.Active && u.IsOnline && u.LastSeen >= threshold)
@@ -319,7 +321,7 @@ public class UserController : ControllerBase
                     lastSeen = u.LastSeen,
                     loginTime = u.LoginTime,
                     socketCount = 1,
-                    status = "Active in last 10m"
+                    status = "Active in last 15m"
                 })
                 .OrderBy(u => u.name)
                 .ToListAsync();
@@ -350,10 +352,26 @@ public class UserController : ControllerBase
                 return NotFound(new { success = false, message = "User not found" });
             }
 
-            user.IsOnline = true;
-            user.LastSeen = DateTime.UtcNow;
-            user.LoginTime ??= DateTime.UtcNow;
-            user.UpdatedAt = DateTime.UtcNow;
+            var now = DateTime.UtcNow;
+            var sessionId = User.FindFirst(UserSessionService.SessionIdClaimType)?.Value;
+            var validationCode = _userSessionService.GetValidationFailureCode(user, sessionId, now);
+            if (validationCode != null)
+            {
+                if (validationCode == UserSessionService.SessionExpiredCode)
+                {
+                    _userSessionService.EndSession(user, now);
+                    await _context.SaveChangesAsync();
+                }
+
+                return Unauthorized(new
+                {
+                    success = false,
+                    code = validationCode,
+                    message = _userSessionService.GetUnauthorizedMessage(validationCode)
+                });
+            }
+
+            _userSessionService.TouchSession(user, now);
 
             await _context.SaveChangesAsync();
 
@@ -408,6 +426,7 @@ public class UserController : ControllerBase
             // EF Core Batch update
             await _context.Users.ExecuteUpdateAsync(s => s
                 .SetProperty(u => u.IsOnline, false)
+                .SetProperty(u => u.ActiveSessionId, (string?)null)
                 .SetProperty(u => u.SocketIds, (string?)null));
 
             return Ok(new { success = true, message = "All users marked offline" });
