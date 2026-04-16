@@ -98,29 +98,50 @@ public class ExtensionController : ControllerBase
             if (request.RequestedDaysSought <= currentDaysSought)
                 return BadRequest(new { message = $"Requested days ({request.RequestedDaysSought}) must be greater than current days ({currentDaysSought})" });
 
-            // Create extension
-            var extension = new Extension
+            var returnedExtension = await _context.Extensions
+                .Include(e => e.Approvers)
+                    .ThenInclude(a => a.User)
+                .Include(e => e.History)
+                .Include(e => e.AdditionalFiles)
+                .Where(e =>
+                    e.DeferralId == request.DeferralId &&
+                    e.RequestedById == userId &&
+                    e.Status == ExtensionStatus.ReturnedForRework)
+                .OrderByDescending(e => e.UpdatedAt)
+                .FirstOrDefaultAsync();
+
+            var isResubmission = returnedExtension != null;
+
+            var extension = returnedExtension ?? new Extension
             {
                 DeferralId = request.DeferralId,
-                DeferralNumber = deferral.DeferralNumber,
-                CustomerName = deferral.CustomerName,
-                CustomerNumber = deferral.CustomerNumber,
-                DclNumber = deferral.DclNumber,
-                LoanAmount = deferral.LoanAmount,
-                NextDueDate = deferral.NextDueDate,
-                NextDocumentDueDate = deferral.NextDocumentDueDate,
-                SlaExpiry = deferral.SlaExpiry,
-                CurrentDaysSought = currentDaysSought,
-                RequestedDaysSought = request.RequestedDaysSought,
-                ExtensionReason = request.ExtensionReason,
                 RequestedById = userId,
                 RequestedByName = userName,
-                Status = ExtensionStatus.PendingApproval,
                 CreatedAt = DateTime.UtcNow,
-                UpdatedAt = DateTime.UtcNow
             };
 
-            // Handle Additional Files
+            extension.DeferralId = request.DeferralId;
+            extension.DeferralNumber = deferral.DeferralNumber;
+            extension.CustomerName = deferral.CustomerName;
+            extension.CustomerNumber = deferral.CustomerNumber;
+            extension.DclNumber = deferral.DclNumber;
+            extension.LoanAmount = deferral.LoanAmount;
+            extension.NextDueDate = deferral.NextDueDate;
+            extension.NextDocumentDueDate = deferral.NextDocumentDueDate;
+            extension.SlaExpiry = deferral.SlaExpiry;
+            extension.CurrentDaysSought = currentDaysSought;
+            extension.RequestedDaysSought = request.RequestedDaysSought;
+            extension.ExtensionReason = request.ExtensionReason;
+            extension.RequestedById = userId;
+            extension.RequestedByName = userName;
+            extension.UpdatedAt = DateTime.UtcNow;
+            extension.RejectionReason = null;
+            extension.RejectedBy = null;
+            extension.RejectedById = null;
+            extension.RejectedDate = null;
+
+            extension.AdditionalFiles.Clear();
+
             if (request.AdditionalFiles != null && request.AdditionalFiles.Any())
             {
                 foreach (var fileDto in request.AdditionalFiles)
@@ -207,53 +228,71 @@ public class ExtensionController : ControllerBase
                 _logger.LogWarning(ex, "Failed to compute extension selected documents");
             }
 
-            // Copy approvers from deferral
-            var deferralApprovers = await _context.Approvers
-                .Where(a => a.DeferralId == deferral.Id)
-                .Include(a => a.User)
-                .ToListAsync();
-
-            if (!deferralApprovers.Any())
-                return BadRequest(new { message = "Deferral must have approvers to create extension" });
-
-            var orderedDeferralApprovers = deferralApprovers
-                .Select((approver, originalIndex) => new
-                {
-                    Approver = approver,
-                    OriginalIndex = originalIndex,
-                    Sequence = GetApproverSequenceValue(approver)
-                })
-                .OrderBy(x => x.Sequence)
-                .ThenBy(x => x.OriginalIndex)
-                .Select(x => x.Approver)
-                .ToList();
-
-            foreach (var approver in orderedDeferralApprovers.Select((value, index) => new { value, index }))
+            if (isResubmission)
             {
-                extension.Approvers.Add(new ExtensionApprover
+                ResetExtensionApproversForResubmission(extension);
+            }
+            else
+            {
+                var deferralApprovers = await _context.Approvers
+                    .Where(a => a.DeferralId == deferral.Id)
+                    .Include(a => a.User)
+                    .ToListAsync();
+
+                if (!deferralApprovers.Any())
+                    return BadRequest(new { message = "Deferral must have approvers to create extension" });
+
+                var orderedDeferralApprovers = deferralApprovers
+                    .Select((approver, originalIndex) => new
+                    {
+                        Approver = approver,
+                        OriginalIndex = originalIndex,
+                        Sequence = GetApproverSequenceValue(approver)
+                    })
+                    .OrderBy(x => x.Sequence)
+                    .ThenBy(x => x.OriginalIndex)
+                    .Select(x => x.Approver)
+                    .ToList();
+
+                foreach (var approver in orderedDeferralApprovers.Select((value, index) => new { value, index }))
                 {
-                    UserId = approver.value.UserId,
-                    User = approver.value.User,
-                    Role = approver.value.Role,
-                    ApprovalStatus = ApproverApprovalStatus.Pending,
-                    IsCurrent = approver.index == 0,
-                    Sequence = approver.index + 1,
-                });
+                    extension.Approvers.Add(new ExtensionApprover
+                    {
+                        UserId = approver.value.UserId,
+                        User = approver.value.User,
+                        Role = approver.value.Role,
+                        ApprovalStatus = ApproverApprovalStatus.Pending,
+                        IsCurrent = approver.index == 0,
+                        Sequence = approver.index + 1,
+                    });
+                }
+
+                extension.Status = ExtensionStatus.PendingApproval;
+                extension.CurrentApproverIndex = 0;
+                extension.AllApproversApproved = false;
             }
 
             extension.History.Add(new ExtensionHistory
             {
-                Action = "extension_requested",
+                Action = isResubmission ? "extension_resubmitted" : "extension_requested",
                 UserId = userId,
                 UserName = userName,
                 UserRole = User.FindFirst(ClaimTypes.Role)?.Value,
-                Notes = $"Extension requested: {deferral.DaysSought} days -> {request.RequestedDaysSought} days"
+                Notes = $"Extension requested: {deferral.DaysSought} days -> {request.RequestedDaysSought} days",
+                Comment = isResubmission ? $"Resubmitted after rework request from {extension.ReworkRequestedBy ?? "approver"}" : null
             });
 
-            _context.Extensions.Add(extension);
+            if (isResubmission)
+            {
+                extension.ReworkRequestedDate = null;
+            }
+            else
+            {
+                _context.Extensions.Add(extension);
+            }
 
             // Update deferral to indicate it has a pending extension
-            deferral.ExtensionStatus = ExtensionStatus.PendingApproval.ToString();
+            deferral.ExtensionStatus = extension.Status.ToString();
             deferral.UpdatedAt = DateTime.UtcNow;
 
             await _context.SaveChangesAsync();
@@ -593,6 +632,84 @@ public class ExtensionController : ControllerBase
         catch (Exception ex)
         {
             _logger.LogError(ex, "Error rejecting extension");
+            return StatusCode(500, new { message = "Internal server error" });
+        }
+    }
+
+    [HttpPut("{id}/return-for-rework")]
+    public async Task<IActionResult> ReturnExtensionForRework(Guid id, [FromBody] ReturnForReworkExtensionRequest request)
+    {
+        try
+        {
+            if (string.IsNullOrWhiteSpace(request?.Reason))
+                return BadRequest(new { message = "Rework reason is required" });
+
+            var userId = Guid.Parse(User.FindFirst("id")?.Value ?? string.Empty);
+            var userName = User.FindFirst("name")?.Value ?? "Approver";
+
+            var extension = await _context.Extensions
+                .Include(e => e.Approvers)
+                .Include(e => e.History)
+                .Include(e => e.Deferral)
+                .FirstOrDefaultAsync(e => e.Id == id);
+
+            if (extension == null)
+                return NotFound(new { message = "Extension not found" });
+
+            var currentApprover = extension.Approvers.FirstOrDefault(a => a.IsCurrent);
+            if (currentApprover == null || currentApprover.UserId != userId)
+                return StatusCode(403, new { message = "Only current approver can return this extension for rework" });
+
+            currentApprover.ApprovalStatus = ApproverApprovalStatus.ReturnedForRework;
+            currentApprover.ApprovalDate = DateTime.UtcNow;
+            currentApprover.ApprovalComment = request.Reason.Trim();
+            currentApprover.IsCurrent = false;
+
+            extension.Status = ExtensionStatus.ReturnedForRework;
+            extension.ReworkRequestedBy = userName;
+            extension.ReworkRequestedById = userId;
+            extension.ReworkRequestedDate = DateTime.UtcNow;
+            extension.ReworkComments = request.Reason.Trim();
+            extension.AllApproversApproved = false;
+            extension.UpdatedAt = DateTime.UtcNow;
+
+            extension.History.Add(new ExtensionHistory
+            {
+                Action = "returned_for_rework_by_approver",
+                UserId = userId,
+                UserName = userName,
+                UserRole = User.FindFirst(ClaimTypes.Role)?.Value,
+                Date = DateTime.UtcNow,
+                Comment = request.Reason.Trim()
+            });
+
+            var deferral = await _context.Deferrals
+                .Include(d => d.Approvers)
+                .FirstOrDefaultAsync(d => d.Id == extension.DeferralId);
+            if (deferral != null)
+            {
+                deferral.ExtensionStatus = extension.Status.ToString();
+                deferral.UpdatedAt = DateTime.UtcNow;
+
+                var deferralApprover = deferral.Approvers.FirstOrDefault(a => a.UserId == userId);
+                if (deferralApprover != null)
+                {
+                    deferralApprover.Returned = true;
+                    deferralApprover.ReturnedAt = DateTime.UtcNow;
+                }
+
+                extension.Deferral = deferral;
+            }
+
+            await _context.SaveChangesAsync();
+
+            DeserializeExtensionSelectedDocuments(extension);
+
+            return Ok(new { message = "Extension returned for rework", extension, deferral = extension.Deferral });
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Error returning extension for rework");
             return StatusCode(500, new { message = "Internal server error" });
         }
     }
@@ -1014,5 +1131,54 @@ public class ExtensionController : ControllerBase
         }
 
         return int.MaxValue;
+    }
+
+    private static void ResetExtensionApproversForResubmission(Extension extension)
+    {
+        var orderedApprovers = extension.Approvers
+            .OrderBy(a => a.Sequence)
+            .ToList();
+
+        if (!orderedApprovers.Any())
+        {
+            extension.Status = ExtensionStatus.PendingApproval;
+            extension.CurrentApproverIndex = 0;
+            extension.AllApproversApproved = false;
+            return;
+        }
+
+        var returningApprover = orderedApprovers.FirstOrDefault(a =>
+            extension.ReworkRequestedById.HasValue && a.UserId == extension.ReworkRequestedById.Value)
+            ?? orderedApprovers.FirstOrDefault(a => a.ApprovalStatus == ApproverApprovalStatus.ReturnedForRework)
+            ?? orderedApprovers.First();
+
+        var returningApproverIndex = orderedApprovers.FindIndex(a => a.Id == returningApprover.Id);
+        if (returningApproverIndex < 0)
+        {
+            returningApproverIndex = 0;
+        }
+
+        for (var index = 0; index < orderedApprovers.Count; index++)
+        {
+            var approver = orderedApprovers[index];
+            var keepApproved = index < returningApproverIndex && approver.ApprovalStatus == ApproverApprovalStatus.Approved;
+
+            if (keepApproved)
+            {
+                approver.IsCurrent = false;
+                continue;
+            }
+
+            approver.ApprovalStatus = ApproverApprovalStatus.Pending;
+            approver.ApprovalDate = null;
+            approver.ApprovalComment = null;
+            approver.IsCurrent = index == returningApproverIndex;
+        }
+
+        extension.Status = returningApproverIndex > 0
+            ? ExtensionStatus.InReview
+            : ExtensionStatus.PendingApproval;
+        extension.CurrentApproverIndex = returningApproverIndex;
+        extension.AllApproversApproved = false;
     }
 }

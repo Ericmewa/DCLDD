@@ -65,6 +65,11 @@ public class RejectExtensionRequest
     public string Reason { get; set; } = string.Empty;
 }
 
+public class ReturnForReworkExtensionRequest
+{
+    public string Reason { get; set; } = string.Empty;
+}
+
 // Extension Approver DTO
 public class ExtensionApproverDto
 {

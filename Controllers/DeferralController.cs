@@ -3042,7 +3042,8 @@ public class DeferralController : ControllerBase
                         item => item!,
                         StringComparer.OrdinalIgnoreCase);
 
-                    var hasRejectedDocuments = false;
+                    var approvedDocuments = new List<CloseRequestDocumentState>();
+                    var rejectedDocuments = new List<CloseRequestDocumentState>();
                     var hasPendingDocuments = false;
 
                 foreach (var closeRequestDocument in store.CloseRequestDocuments)
@@ -3064,11 +3065,15 @@ public class DeferralController : ControllerBase
                     closeRequestDocument.CreatorReviewedByName = actorName;
                     closeRequestDocument.CreatorReviewedAt = DateTime.UtcNow;
 
-                    if (string.Equals(normalizedDecision, "rejected", StringComparison.OrdinalIgnoreCase))
+                    if (string.Equals(normalizedDecision, "approved", StringComparison.OrdinalIgnoreCase))
                     {
-                        hasRejectedDocuments = true;
+                        approvedDocuments.Add(closeRequestDocument);
                     }
-                    else if (!string.Equals(normalizedDecision, "approved", StringComparison.OrdinalIgnoreCase))
+                    else if (string.Equals(normalizedDecision, "rejected", StringComparison.OrdinalIgnoreCase))
+                    {
+                        rejectedDocuments.Add(closeRequestDocument);
+                    }
+                    else
                     {
                         hasPendingDocuments = true;
                     }
@@ -3079,9 +3084,12 @@ public class DeferralController : ControllerBase
                     return BadRequest(new { error = "Please approve or reject every close request document before submitting your review" });
                 }
 
-                deferral.Status = hasRejectedDocuments
-                    ? DeferralStatus.CloseRequested
-                    : DeferralStatus.CloseRequestedCreatorApproved;
+                store.CheckerCloseRequestDocuments = NormalizeCloseRequestDocuments(approvedDocuments);
+                store.CloseRequestDocuments = NormalizeCloseRequestDocuments(rejectedDocuments);
+
+                deferral.Status = approvedDocuments.Count > 0
+                    ? DeferralStatus.CloseRequestedCreatorApproved
+                    : DeferralStatus.CloseRequested;
             }
             else
             {
@@ -3156,7 +3164,9 @@ public class DeferralController : ControllerBase
             {
                 success = true,
                 message = deferral.Status == DeferralStatus.CloseRequestedCreatorApproved
-                    ? "Close request approved by creator and sent to checker"
+                    ? (store.CloseRequestDocuments.Count > 0
+                        ? "Creator review saved. Approved documents were sent to checker and rejected documents remain with RM"
+                        : "Close request approved by creator and sent to checker")
                     : "Creator review saved. Rejected documents remain pending RM correction",
                 deferral,
                 status = deferral.Status.ToString()
@@ -3193,21 +3203,96 @@ public class DeferralController : ControllerBase
             if (deferral.Status != DeferralStatus.CloseRequestedCreatorApproved)
                 return BadRequest(new { error = "Deferral is not awaiting checker close-request approval" });
 
-            deferral.Status = DeferralStatus.Closed;
             deferral.UpdatedAt = DateTime.UtcNow;
 
             var actorName = User.FindFirst(ClaimTypes.Name)?.Value ?? "Checker";
             var store = ParseDeferralCommentStore(deferral.ReworkComments);
+            var responseMessage = "Close request approved by checker. Deferral closed.";
 
-            if (store.CloseRequestDocuments.Count > 0)
+            if (store.CheckerCloseRequestDocuments.Count > 0)
             {
-                foreach (var closeRequestDocument in store.CloseRequestDocuments)
+                var decisionLookup = (request?.CheckerDocumentDecisions ?? new List<CloseRequestDocumentDecisionRequest>())
+                    .Where(item => !string.IsNullOrWhiteSpace(item?.DocumentName))
+                    .ToDictionary(
+                        item => NormalizeCloseRequestDocumentKey(item!.DocumentName),
+                        item => item!,
+                        StringComparer.OrdinalIgnoreCase);
+
+                var approvedDocuments = new List<CloseRequestDocumentState>();
+                var rejectedDocuments = new List<CloseRequestDocumentState>();
+                var hasPendingDocuments = false;
+
+                foreach (var closeRequestDocument in store.CheckerCloseRequestDocuments)
                 {
-                    closeRequestDocument.CheckerStatus = "approved";
-                    closeRequestDocument.CheckerComment = request?.Comment?.Trim();
+                    var key = NormalizeCloseRequestDocumentKey(closeRequestDocument.DocumentName);
+                    if (!decisionLookup.TryGetValue(key, out var decision))
+                    {
+                        return BadRequest(new { error = $"Please review the uploaded close document for {closeRequestDocument.DocumentName}" });
+                    }
+
+                    var normalizedDecision = string.Equals(decision.Status, "approved", StringComparison.OrdinalIgnoreCase)
+                        ? "approved"
+                        : string.Equals(decision.Status, "rejected", StringComparison.OrdinalIgnoreCase)
+                            ? "rejected"
+                            : "pending";
+
+                    closeRequestDocument.CheckerStatus = normalizedDecision;
+                    closeRequestDocument.CheckerComment = decision.Comment?.Trim();
                     closeRequestDocument.CheckerReviewedByName = actorName;
                     closeRequestDocument.CheckerReviewedAt = DateTime.UtcNow;
+
+                    if (string.Equals(normalizedDecision, "approved", StringComparison.OrdinalIgnoreCase))
+                    {
+                        approvedDocuments.Add(closeRequestDocument);
+                    }
+                    else if (string.Equals(normalizedDecision, "rejected", StringComparison.OrdinalIgnoreCase))
+                    {
+                        rejectedDocuments.Add(closeRequestDocument);
+                    }
+                    else
+                    {
+                        hasPendingDocuments = true;
+                    }
                 }
+
+                if (hasPendingDocuments)
+                {
+                    return BadRequest(new { error = "Please approve or reject every close request document before submitting your review" });
+                }
+
+                if (rejectedDocuments.Count > 0)
+                {
+                    store.ArchivedCloseRequestDocuments = NormalizeCloseRequestDocuments(
+                        (store.ArchivedCloseRequestDocuments ?? new List<CloseRequestDocumentState>())
+                            .Concat(approvedDocuments));
+                    store.CloseRequestDocuments = NormalizeCloseRequestDocuments(
+                        (store.CloseRequestDocuments ?? new List<CloseRequestDocumentState>())
+                            .Concat(rejectedDocuments));
+                    store.CheckerCloseRequestDocuments = new List<CloseRequestDocumentState>();
+                    deferral.Status = store.CloseRequestDocuments.Count > 0
+                        ? DeferralStatus.CloseRequested
+                        : DeferralStatus.Closed;
+                    responseMessage = "Checker review saved. Rejected documents remain with RM for correction.";
+                }
+                else
+                {
+                    store.ArchivedCloseRequestDocuments = NormalizeCloseRequestDocuments(
+                        (store.ArchivedCloseRequestDocuments ?? new List<CloseRequestDocumentState>())
+                            .Concat(approvedDocuments));
+                    store.CheckerCloseRequestDocuments = new List<CloseRequestDocumentState>();
+                    deferral.Status = store.CloseRequestDocuments.Count > 0
+                        ? DeferralStatus.CloseRequested
+                        : DeferralStatus.Closed;
+                    responseMessage = deferral.Status == DeferralStatus.Closed
+                        ? "Close request approved by checker. Deferral closed."
+                        : "Checker review saved. Approved documents were closed and remaining rejected documents stay with RM.";
+                }
+            }
+            else
+            {
+                deferral.Status = store.CloseRequestDocuments.Count > 0
+                    ? DeferralStatus.CloseRequested
+                    : DeferralStatus.Closed;
             }
 
             if (!string.IsNullOrWhiteSpace(request?.Comment))
@@ -3232,44 +3317,51 @@ public class DeferralController : ControllerBase
             var workflowRecipients = await GetDeferralWorkflowRecipientsAsync(deferral);
             AddDeferralNotification(
                 deferral.CreatedById,
-                $"Close request for deferral {deferral.DeferralNumber} was approved by checker and the deferral is now closed."
+                deferral.Status == DeferralStatus.Closed
+                    ? $"Close request for deferral {deferral.DeferralNumber} was approved by checker and the deferral is now closed."
+                    : $"Checker review for close request on deferral {deferral.DeferralNumber} was saved. Rejected documents require RM correction."
             );
-            AddDeferralNotification(
-                workflowRecipients.CreatorUserId,
-                $"Close request for deferral {deferral.DeferralNumber} was approved by checker and the deferral is now closed."
-            );
+            if (deferral.Status == DeferralStatus.Closed)
+            {
+                AddDeferralNotification(
+                    workflowRecipients.CreatorUserId,
+                    $"Close request for deferral {deferral.DeferralNumber} was approved by checker and the deferral is now closed."
+                );
+            }
 
             await _context.SaveChangesAsync();
             HydrateDeferralComments(deferral);
 
-            // Notify RM that close-request was approved by checker (final close)
-            try
+            if (deferral.Status == DeferralStatus.Closed)
             {
-                var rm = await _context.Users.FindAsync(deferral.CreatedById);
-                if (rm != null && !string.IsNullOrWhiteSpace(rm.Email))
+                try
                 {
-                    var rmName = string.IsNullOrWhiteSpace(rm.Name) ? "Relationship Manager" : rm.Name;
-                    await TrySendWorkflowEmailAsync(
-                        () => _emailService.SendDeferralApprovalConfirmationAsync(
-                            rm.Email,
-                            rmName,
-                            deferral.DeferralNumber,
-                            string.IsNullOrWhiteSpace(deferral.CustomerName) ? "Customer" : deferral.CustomerName,
-                            null,
-                            true),
-                        "⚠️ Failed to notify RM after close-request checker approval for {DeferralNumber}",
-                        deferral.DeferralNumber);
+                    var rm = await _context.Users.FindAsync(deferral.CreatedById);
+                    if (rm != null && !string.IsNullOrWhiteSpace(rm.Email))
+                    {
+                        var rmName = string.IsNullOrWhiteSpace(rm.Name) ? "Relationship Manager" : rm.Name;
+                        await TrySendWorkflowEmailAsync(
+                            () => _emailService.SendDeferralApprovalConfirmationAsync(
+                                rm.Email,
+                                rmName,
+                                deferral.DeferralNumber,
+                                string.IsNullOrWhiteSpace(deferral.CustomerName) ? "Customer" : deferral.CustomerName,
+                                null,
+                                true),
+                            "⚠️ Failed to notify RM after close-request checker approval for {DeferralNumber}",
+                            deferral.DeferralNumber);
+                    }
                 }
-            }
-            catch (Exception rmNotifyEx)
-            {
-                _logger.LogWarning(rmNotifyEx, "⚠️ Failed to prepare RM email after close-request checker approval for {DeferralNumber}", deferral.DeferralNumber);
+                catch (Exception rmNotifyEx)
+                {
+                    _logger.LogWarning(rmNotifyEx, "⚠️ Failed to prepare RM email after close-request checker approval for {DeferralNumber}", deferral.DeferralNumber);
+                }
             }
 
             return Ok(new
             {
                 success = true,
-                message = "Close request approved by checker. Deferral closed.",
+                message = responseMessage,
                 deferral,
                 status = deferral.Status.ToString()
             });
@@ -4124,6 +4216,8 @@ public class DeferralController : ControllerBase
         deferral.RmReason = store.RmReason;
         deferral.LastReturnedByRole = store.LastReturnedByRole;
         deferral.CloseRequestDocuments = NormalizeCloseRequestDocuments(store.CloseRequestDocuments);
+        deferral.CheckerCloseRequestDocuments = NormalizeCloseRequestDocuments(store.CheckerCloseRequestDocuments);
+        deferral.ClosedCloseRequestDocuments = NormalizeCloseRequestDocuments(store.ArchivedCloseRequestDocuments);
         var hydratedComments = (store.Comments ?? new List<DeferralCommentEntry>())
             .Where(c => !string.IsNullOrWhiteSpace(c.Text))
             .OrderBy(c => c.CreatedAt ?? DateTime.MinValue)
@@ -4446,6 +4540,8 @@ public class DeferralCommentStore
     public string? LastReturnedByRole { get; set; }
     public List<DeferralCommentEntry> Comments { get; set; } = new();
     public List<CloseRequestDocumentState> CloseRequestDocuments { get; set; } = new();
+    public List<CloseRequestDocumentState> CheckerCloseRequestDocuments { get; set; } = new();
+    public List<CloseRequestDocumentState> ArchivedCloseRequestDocuments { get; set; } = new();
 }
 
 public class ApprovalRequest

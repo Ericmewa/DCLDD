@@ -93,6 +93,12 @@ public class Deferral
     [NotMapped]
     public List<CloseRequestDocumentState> CloseRequestDocuments { get; set; } = new();
 
+    [NotMapped]
+    public List<CloseRequestDocumentState> CheckerCloseRequestDocuments { get; set; } = new();
+
+    [NotMapped]
+    public List<CloseRequestDocumentState> ClosedCloseRequestDocuments { get; set; } = new();
+
     // Extension references
     public string? ExtensionStatus { get; set; }
     public ICollection<Extension> Extensions { get; set; } = new List<Extension>();

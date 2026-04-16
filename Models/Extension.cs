@@ -199,5 +199,6 @@ public enum ApproverApprovalStatus
 {
     Pending,
     Approved,
-    Rejected
+    Rejected,
+    ReturnedForRework
 }
