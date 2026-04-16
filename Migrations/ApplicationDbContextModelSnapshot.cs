@@ -40,6 +40,18 @@ namespace NCBA.DCL.Migrations
                     b.Property<string>("Name")
                         .HasColumnType("longtext");
 
+                    b.Property<bool>("Rejected")
+                        .HasColumnType("tinyint(1)");
+
+                    b.Property<DateTime?>("RejectedAt")
+                        .HasColumnType("datetime(6)");
+
+                    b.Property<bool>("Returned")
+                        .HasColumnType("tinyint(1)");
+
+                    b.Property<DateTime?>("ReturnedAt")
+                        .HasColumnType("datetime(6)");
+
                     b.Property<string>("Role")
                         .HasColumnType("longtext");
 
@@ -166,6 +178,9 @@ namespace NCBA.DCL.Migrations
                     b.Property<string>("LoanType")
                         .HasColumnType("longtext");
 
+                    b.Property<Guid?>("LockedByUserId")
+                        .HasColumnType("char(36)");
+
                     b.Property<string>("Remarks")
                         .HasColumnType("longtext");
 
@@ -188,6 +203,8 @@ namespace NCBA.DCL.Migrations
                     b.HasIndex("CreatedById");
 
                     b.HasIndex("CustomerId");
+
+                    b.HasIndex("LockedByUserId");
 
                     b.ToTable("Checklists");
                 });
@@ -290,8 +307,8 @@ namespace NCBA.DCL.Migrations
                         .IsRequired()
                         .HasColumnType("varchar(255)");
 
-                    b.Property<decimal?>("LoanAmount")
-                        .HasColumnType("decimal(65,30)");
+                    b.Property<string>("ExtensionStatus")
+                        .HasColumnType("longtext");
 
                     b.Property<string>("LoanType")
                         .HasColumnType("longtext");
@@ -306,6 +323,9 @@ namespace NCBA.DCL.Migrations
                         .HasColumnType("longtext");
 
                     b.Property<string>("ReworkComments")
+                        .HasColumnType("longtext");
+
+                    b.Property<string>("SelectedDocumentsJson")
                         .HasColumnType("longtext");
 
                     b.Property<DateTime?>("SlaExpiry")
@@ -334,11 +354,17 @@ namespace NCBA.DCL.Migrations
                         .ValueGeneratedOnAdd()
                         .HasColumnType("char(36)");
 
+                    b.Property<int?>("DaysSought")
+                        .HasColumnType("int");
+
                     b.Property<Guid>("DeferralId")
                         .HasColumnType("char(36)");
 
                     b.Property<string>("Name")
                         .HasColumnType("longtext");
+
+                    b.Property<DateTime?>("NextDocumentDueDate")
+                        .HasColumnType("datetime(6)");
 
                     b.Property<Guid?>("UploadedById")
                         .HasColumnType("char(36)");
@@ -587,9 +613,6 @@ namespace NCBA.DCL.Migrations
                         .IsRequired()
                         .HasColumnType("longtext");
 
-                    b.Property<decimal?>("LoanAmount")
-                        .HasColumnType("decimal(65,30)");
-
                     b.Property<DateTime?>("NextDocumentDueDate")
                         .HasColumnType("datetime(6)");
 
@@ -631,6 +654,9 @@ namespace NCBA.DCL.Migrations
 
                     b.Property<DateTime?>("ReworkRequestedDate")
                         .HasColumnType("datetime(6)");
+
+                    b.Property<string>("SelectedDocumentsJson")
+                        .HasColumnType("longtext");
 
                     b.Property<DateTime?>("SlaExpiry")
                         .HasColumnType("datetime(6)");
@@ -1286,6 +1312,9 @@ namespace NCBA.DCL.Migrations
                     b.Property<bool>("Active")
                         .HasColumnType("tinyint(1)");
 
+                    b.Property<string>("ActiveSessionId")
+                        .HasColumnType("longtext");
+
                     b.Property<DateTime>("CreatedAt")
                         .HasColumnType("datetime(6)");
 
@@ -1300,14 +1329,14 @@ namespace NCBA.DCL.Migrations
                         .HasMaxLength(255)
                         .HasColumnType("varchar(255)");
 
-                    b.Property<int>("FailedLoginAttempts")
-                        .HasColumnType("int");
-
                     b.Property<bool>("EmailVerified")
                         .HasColumnType("tinyint(1)");
 
                     b.Property<DateTime?>("EmailVerifiedAt")
                         .HasColumnType("datetime(6)");
+
+                    b.Property<int>("FailedLoginAttempts")
+                        .HasColumnType("int");
 
                     b.Property<bool>("IsArchived")
                         .HasColumnType("tinyint(1)");
@@ -1463,6 +1492,11 @@ namespace NCBA.DCL.Migrations
                         .HasForeignKey("CustomerId")
                         .OnDelete(DeleteBehavior.SetNull);
 
+                    b.HasOne("NCBA.DCL.Models.User", "LockedByUser")
+                        .WithMany("LockedChecklists")
+                        .HasForeignKey("LockedByUserId")
+                        .OnDelete(DeleteBehavior.SetNull);
+
                     b.Navigation("AssignedToCoChecker");
 
                     b.Navigation("AssignedToRM");
@@ -1470,6 +1504,8 @@ namespace NCBA.DCL.Migrations
                     b.Navigation("CreatedBy");
 
                     b.Navigation("Customer");
+
+                    b.Navigation("LockedByUser");
                 });
 
             modelBuilder.Entity("NCBA.DCL.Models.ChecklistLog", b =>
@@ -1584,7 +1620,7 @@ namespace NCBA.DCL.Migrations
                         .OnDelete(DeleteBehavior.SetNull);
 
                     b.HasOne("NCBA.DCL.Models.Deferral", "Deferral")
-                        .WithMany()
+                        .WithMany("Extensions")
                         .HasForeignKey("DeferralId")
                         .OnDelete(DeleteBehavior.SetNull);
 
@@ -1819,6 +1855,8 @@ namespace NCBA.DCL.Migrations
 
                     b.Navigation("Documents");
 
+                    b.Navigation("Extensions");
+
                     b.Navigation("Facilities");
                 });
 
@@ -1859,6 +1897,8 @@ namespace NCBA.DCL.Migrations
                     b.Navigation("CreatedChecklists");
 
                     b.Navigation("CreatedDeferrals");
+
+                    b.Navigation("LockedChecklists");
 
                     b.Navigation("MFALogs");
 

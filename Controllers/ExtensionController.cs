@@ -86,6 +86,15 @@ public class ExtensionController : ControllerBase
             if (currentDaysSought < 1)
                 return BadRequest(new { message = $"Deferral must have valid daysSought field (current value: {currentDaysSought})" });
 
+            if (request.ExtensionDaysByDoc != null && request.ExtensionDaysByDoc.Any(kvp => kvp.Value > 90))
+            {
+                var invalidDocumentNames = string.Join(", ", request.ExtensionDaysByDoc
+                    .Where(kvp => kvp.Value > 90)
+                    .Select(kvp => kvp.Key));
+
+                return BadRequest(new { message = $"Maximum 90 extension days allowed per document. Exceeds limit: {invalidDocumentNames}" });
+            }
+
             if (request.RequestedDaysSought <= currentDaysSought)
                 return BadRequest(new { message = $"Requested days ({request.RequestedDaysSought}) must be greater than current days ({currentDaysSought})" });
 

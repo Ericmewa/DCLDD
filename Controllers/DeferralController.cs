@@ -1,4 +1,3 @@
-
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
@@ -20,6 +19,8 @@ public class DeferralController : ControllerBase
     private readonly ILogger<DeferralController> _logger;
     private readonly IEmailService _emailService;
     private const decimal LoanThreshold = 75000000m;
+    private const int MinDocumentDaysSought = 10;
+    private const int MaxDocumentDaysSought = 90;
 
     public DeferralController(ApplicationDbContext context, ILogger<DeferralController> logger, IEmailService emailService)
     {
@@ -223,6 +224,20 @@ public class DeferralController : ControllerBase
         }
     }
 
+    private static List<string> GetInvalidSelectedDocumentDayEntries(IEnumerable<SelectedDocumentRequest>? selectedDocuments)
+    {
+        if (selectedDocuments == null)
+        {
+            return new List<string>();
+        }
+
+        return selectedDocuments
+            .Where(d => !d.DaysSought.HasValue || d.DaysSought < MinDocumentDaysSought || d.DaysSought > MaxDocumentDaysSought)
+            .Select(d => string.IsNullOrWhiteSpace(d.Name) ? "Unknown" : d.Name!.Trim())
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+    }
+
     // ============================================
     // CREATE & BASIC OPERATIONS
     // ============================================
@@ -242,6 +257,15 @@ public class DeferralController : ControllerBase
             if (request.SelectedDocuments == null || request.SelectedDocuments.Count == 0)
             {
                 return BadRequest(new { error = "At least one document must be selected to determine approvers" });
+            }
+
+            var invalidDocumentNames = GetInvalidSelectedDocumentDayEntries(request.SelectedDocuments);
+            if (invalidDocumentNames.Count > 0)
+            {
+                return BadRequest(new
+                {
+                    error = $"Each requested document must have days sought between {MinDocumentDaysSought} and {MaxDocumentDaysSought}. Invalid documents: {string.Join(", ", invalidDocumentNames)}"
+                });
             }
 
             if (request.LoanAmount == null)
@@ -434,6 +458,15 @@ public class DeferralController : ControllerBase
 
             var firstApproverRequest = request.Approvers.FirstOrDefault();
             var firstApproverId = firstApproverRequest?.UserId ?? firstApproverRequest?.User;
+            var firstApproverRole = string.IsNullOrWhiteSpace(firstApproverRequest?.Role)
+                ? "first approver"
+                : firstApproverRequest!.Role!;
+
+            AddDeferralNotification(
+                deferral.CreatedById,
+                $"Deferral {deferral.DeferralNumber} was submitted successfully and routed to {firstApproverRole} for approval."
+            );
+
             AddDeferralNotification(
                 firstApproverId,
                 $"Deferral {deferral.DeferralNumber} has been submitted and is awaiting your approval."
@@ -463,12 +496,12 @@ public class DeferralController : ControllerBase
                     var firstApproverUser = approverUsers.FirstOrDefault(u => u.Id == firstApproverId.Value);
                     if (!string.IsNullOrWhiteSpace(firstApproverUser?.Email))
                     {
-                        var firstApproverRole = string.IsNullOrWhiteSpace(firstApproverRequest?.Role)
+                        var firstApproverEmailRole = string.IsNullOrWhiteSpace(firstApproverRequest?.Role)
                             ? "Approver"
                             : firstApproverRequest!.Role!;
 
                         recipientDirectory[firstApproverUser.Email] =
-                            (string.IsNullOrWhiteSpace(firstApproverUser.Name) ? "Approver" : firstApproverUser.Name, firstApproverRole);
+                            (string.IsNullOrWhiteSpace(firstApproverUser.Name) ? "Approver" : firstApproverUser.Name, firstApproverEmailRole);
                     }
                 }
 
@@ -688,7 +721,7 @@ public class DeferralController : ControllerBase
         {
             var userIdClaim = User.FindFirst("id")?.Value;
             _logger.LogInformation(string.Format("[DEFERRAL_API] GetMyDeferrals called - User ID claim: {0}", userIdClaim));
-            
+           
             if (string.IsNullOrWhiteSpace(userIdClaim) || !Guid.TryParse(userIdClaim, out var userId))
             {
                 _logger.LogError(string.Format("[DEFERRAL_API] Invalid user ID: {0}", userIdClaim));
@@ -1058,6 +1091,15 @@ public class DeferralController : ControllerBase
             // Handle selected documents update (for removing documents during resubmission)
             if (request.SelectedDocuments != null)
             {
+                var invalidDocumentDayEntries = GetInvalidSelectedDocumentDayEntries(request.SelectedDocuments);
+                if (invalidDocumentDayEntries.Count > 0)
+                {
+                    return BadRequest(new
+                    {
+                        error = $"Each requested document must have days sought between {MinDocumentDaysSought} and {MaxDocumentDaysSought}. Invalid documents: {string.Join(", ", invalidDocumentDayEntries)}"
+                    });
+                }
+
                 _logger.LogWarning($"[DEFERRAL-DELETE-RECV] Received {request.SelectedDocuments.Count} selectedDocuments from frontend");
                 foreach (var doc in request.SelectedDocuments)
                 {
@@ -1302,7 +1344,13 @@ public class DeferralController : ControllerBase
             // (when approver flow is updated we preserve any already-approved approvers)
             if (request.Status == DeferralStatus.Pending)
             {
-                deferral.Status = DeferralStatus.Pending;
+                var resubmissionCommentStore = ParseDeferralCommentStore(deferral.ReworkComments);
+                var returnedByRole = resubmissionCommentStore.LastReturnedByRole;
+
+                deferral.Status = deferral.Status == DeferralStatus.ReturnedForRework
+                    && string.Equals(returnedByRole, "checker", StringComparison.OrdinalIgnoreCase)
+                    ? DeferralStatus.PartiallyApproved
+                    : DeferralStatus.Pending;
 
                 if (!approverFlowUpdated)
                 {
@@ -1590,6 +1638,7 @@ public class DeferralController : ControllerBase
         try
         {
             var deferral = await _context.Deferrals
+                .Include(d => d.CreatedBy)
                 .Include(d => d.Approvers)
                     .ThenInclude(a => a.User)
                 .FirstOrDefaultAsync(d => d.Id == id);
@@ -1869,12 +1918,6 @@ public class DeferralController : ControllerBase
                         "⚠️ Deferral approved but failed to send approval confirmation email for {DeferralNumber}",
                         deferral.DeferralNumber);
                 }
-                else
-                {
-                    _logger.LogWarning(
-                        "⚠️ Deferral approved but approval confirmation email was skipped for {DeferralNumber}: current approver email is missing",
-                        deferral.DeferralNumber);
-                }
             }
             catch (Exception emailEx)
             {
@@ -1910,12 +1953,6 @@ public class DeferralController : ControllerBase
                             "⚠️ Deferral approved but failed to notify next approver for {DeferralNumber}",
                             deferral.DeferralNumber);
                     }
-                    else
-                    {
-                        _logger.LogWarning(
-                            "⚠️ Deferral approved but next approver email was skipped for {DeferralNumber}: next approver email is missing",
-                            deferral.DeferralNumber);
-                    }
                 }
             }
             catch (Exception emailEx)
@@ -1926,7 +1963,7 @@ public class DeferralController : ControllerBase
             // Notify RM that an approver has approved and where the deferral moved next
             try
             {
-                var rm = deferral.CreatedBy;
+                var rm = deferral.CreatedBy ?? await _context.Users.FindAsync(deferral.CreatedById);
                 if (rm != null && !string.IsNullOrWhiteSpace(rm.Email))
                 {
                     var rmName = string.IsNullOrWhiteSpace(rm.Name) ? "Relationship Manager" : rm.Name;
@@ -2389,6 +2426,17 @@ public class DeferralController : ControllerBase
             {
                 _logger.LogWarning("⚠️ [SubmitExtension] No extension days provided");
                 return BadRequest(new { error = "At least one document extension is required" });
+            }
+
+            // Validate that no document extension exceeds 90 days
+            var invalidExtensions = request.ExtensionDaysByDocument
+                .Where(kvp => kvp.Value > 90)
+                .ToList();
+            if (invalidExtensions.Count > 0)
+            {
+                var invalidDocNames = string.Join(", ", invalidExtensions.Select(kvp => kvp.Key));
+                _logger.LogWarning("⚠️ [SubmitExtension] Extension exceeds 90-day limit: {Documents}", invalidDocNames);
+                return BadRequest(new { error = $"Maximum 90 days allowed per document extension. Exceeds limit: {invalidDocNames}" });
             }
 
             // Calculate total requested days (max per document)
