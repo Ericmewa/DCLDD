@@ -146,8 +146,8 @@ public class UploadsController : ControllerBase
             if (upload.FileData == null || upload.FileData.Length == 0)
                 return NotFound(new { success = false, error = "File data not found" });
 
-            // Return file as binary with appropriate content type
-            return File(upload.FileData, upload.FileType ?? "application/octet-stream", upload.FileName);
+            // Return file inline so the frontend View action can open PDFs/images in the browser.
+            return File(upload.FileData, upload.FileType ?? "application/octet-stream");
         }
         catch (Exception ex)
         {

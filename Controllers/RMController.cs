@@ -249,6 +249,7 @@ public class RMController : ControllerBase
                     if (!string.IsNullOrEmpty(updatedDoc.FileUrl))
                     {
                         doc.FileUrl = updatedDoc.FileUrl;
+                        var sourceUploadMetadata = await ResolveUploadMetadataAsync(updatedDoc.FileUrl);
 
                         var timestamp = DateTime.UtcNow;
                         var existingUpload = await _context.Uploads
@@ -265,8 +266,11 @@ public class RMController : ControllerBase
                                 DocumentId = updatedDoc.DocumentId.Value,
                                 DocumentName = doc.Name,
                                 Category = updatedDoc.Category,
-                                FileName = ExtractFileNameFromUrl(updatedDoc.FileUrl) ?? doc.Name,
+                                FileName = sourceUploadMetadata.FileName ?? ExtractFileNameFromUrl(updatedDoc.FileUrl) ?? doc.Name,
                                 FileUrl = updatedDoc.FileUrl,
+                                FileData = sourceUploadMetadata.FileData,
+                                FileSize = sourceUploadMetadata.FileSize,
+                                FileType = sourceUploadMetadata.FileType,
                                 UploadedBy = userName,
                                 UploadedByRole = userRole,
                                 Status = "active",
@@ -278,12 +282,14 @@ public class RMController : ControllerBase
                         {
                             existingUpload.DocumentName = doc.Name;
                             existingUpload.Category = updatedDoc.Category;
-                            existingUpload.FileName = ExtractFileNameFromUrl(updatedDoc.FileUrl) ?? doc.Name;
+                            existingUpload.FileName = sourceUploadMetadata.FileName ?? existingUpload.FileName ?? ExtractFileNameFromUrl(updatedDoc.FileUrl) ?? doc.Name;
                             existingUpload.FileUrl = updatedDoc.FileUrl;
+                            existingUpload.FileData = sourceUploadMetadata.FileData ?? existingUpload.FileData;
+                            existingUpload.FileSize = sourceUploadMetadata.FileSize > 0 ? sourceUploadMetadata.FileSize : existingUpload.FileSize;
+                            existingUpload.FileType = sourceUploadMetadata.FileType ?? existingUpload.FileType;
                             existingUpload.UploadedBy = userName;
                             existingUpload.UploadedByRole = userRole;
                             existingUpload.Status = "active";
-                            existingUpload.CreatedAt = timestamp;
                             existingUpload.UpdatedAt = timestamp;
                         }
                     }
@@ -740,6 +746,41 @@ public class RMController : ControllerBase
         var normalizedUrl = fileUrl.Split('?', '#')[0];
         var segments = normalizedUrl.Split('/', StringSplitOptions.RemoveEmptyEntries);
         return segments.Length > 0 ? segments[^1] : null;
+    }
+
+    private async Task<(string? FileName, string? FileType, long FileSize, byte[]? FileData)> ResolveUploadMetadataAsync(string? fileUrl)
+    {
+        if (string.IsNullOrWhiteSpace(fileUrl))
+        {
+            return (null, null, 0, null);
+        }
+
+        var normalizedUrl = fileUrl.Split('?', '#')[0].Trim();
+        var segments = normalizedUrl.Split('/', StringSplitOptions.RemoveEmptyEntries);
+
+        if (segments.Length < 3 ||
+            !string.Equals(segments[0], "api", StringComparison.OrdinalIgnoreCase) ||
+            !string.Equals(segments[1], "uploads", StringComparison.OrdinalIgnoreCase) ||
+            !Guid.TryParse(segments[^1], out var uploadId))
+        {
+            return (null, null, 0, null);
+        }
+
+        var existingUpload = await _context.Uploads
+            .AsNoTracking()
+            .FirstOrDefaultAsync(upload => upload.Id == uploadId);
+
+        if (existingUpload == null)
+        {
+            return (null, null, 0, null);
+        }
+
+        return (
+            existingUpload.FileName,
+            existingUpload.FileType,
+            existingUpload.FileSize,
+            existingUpload.FileData
+        );
     }
 
     // DELETE /api/rmChecklist/:checklistId/document/:documentId

@@ -607,7 +607,9 @@ public class DeferralController : ControllerBase
         try
         {
             var deferrals = await _context.Deferrals
-                .Where(d => d.Status == DeferralStatus.Approved)
+                .Where(d =>
+                    d.Status == DeferralStatus.Approved ||
+                    d.Status == DeferralStatus.CloseRequestedCreatorApproved)
                 .Include(d => d.CreatedBy)
                 .Include(d => d.Facilities)
                 .Include(d => d.Documents)
@@ -3089,7 +3091,7 @@ public class DeferralController : ControllerBase
 
                 deferral.Status = approvedDocuments.Count > 0
                     ? DeferralStatus.CloseRequestedCreatorApproved
-                    : DeferralStatus.CloseRequested;
+                    : DeferralStatus.Approved;
             }
             else
             {
@@ -3167,7 +3169,7 @@ public class DeferralController : ControllerBase
                     ? (store.CloseRequestDocuments.Count > 0
                         ? "Creator review saved. Approved documents were sent to checker and rejected documents remain with RM"
                         : "Close request approved by creator and sent to checker")
-                    : "Creator review saved. Rejected documents remain pending RM correction",
+                    : "Creator review saved. Rejected documents remain under approved deferrals for RM correction",
                 deferral,
                 status = deferral.Status.ToString()
             });
@@ -3270,7 +3272,7 @@ public class DeferralController : ControllerBase
                             .Concat(rejectedDocuments));
                     store.CheckerCloseRequestDocuments = new List<CloseRequestDocumentState>();
                     deferral.Status = store.CloseRequestDocuments.Count > 0
-                        ? DeferralStatus.CloseRequested
+                        ? DeferralStatus.Approved
                         : DeferralStatus.Closed;
                     responseMessage = "Checker review saved. Rejected documents remain with RM for correction.";
                 }
@@ -3281,7 +3283,7 @@ public class DeferralController : ControllerBase
                             .Concat(approvedDocuments));
                     store.CheckerCloseRequestDocuments = new List<CloseRequestDocumentState>();
                     deferral.Status = store.CloseRequestDocuments.Count > 0
-                        ? DeferralStatus.CloseRequested
+                        ? DeferralStatus.Approved
                         : DeferralStatus.Closed;
                     responseMessage = deferral.Status == DeferralStatus.Closed
                         ? "Close request approved by checker. Deferral closed."
@@ -3291,7 +3293,7 @@ public class DeferralController : ControllerBase
             else
             {
                 deferral.Status = store.CloseRequestDocuments.Count > 0
-                    ? DeferralStatus.CloseRequested
+                    ? DeferralStatus.Approved
                     : DeferralStatus.Closed;
             }
 
