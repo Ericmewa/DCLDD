@@ -1503,6 +1503,7 @@ public class CoCreatorController : ControllerBase
 
                 _logger.LogInformation($"✅ Assigning to new Co-Checker: {leastBusyChecker.Id}");
                 checklist.AssignedToCoCheckerId = leastBusyChecker.Id;
+                checklist.AssignedToCoChecker = leastBusyChecker;
             }
 
             checklist.SubmittedToCoChecker = request.SubmittedToCoChecker ?? true;
@@ -1637,6 +1638,47 @@ public class CoCreatorController : ControllerBase
 
             _logger.LogInformation($"? Assigned Co-Checker: {checklist.AssignedToCoCheckerId}");
 
+            var coCheckerEmailAttempted = false;
+            var coCheckerEmailSent = false;
+            string? coCheckerEmailReason = null;
+
+            try
+            {
+                if (checklist.AssignedToCoChecker == null && checklist.AssignedToCoCheckerId.HasValue)
+                {
+                    checklist.AssignedToCoChecker = await _context.Users
+                        .FirstOrDefaultAsync(u => u.Id == checklist.AssignedToCoCheckerId.Value);
+                }
+
+                if (checklist.AssignedToCoChecker != null && !string.IsNullOrWhiteSpace(checklist.AssignedToCoChecker.Email))
+                {
+                    coCheckerEmailAttempted = true;
+                    var submittedByName = User.FindFirst("name")?.Value ?? User.Identity?.Name ?? "Co-Creator";
+                    coCheckerEmailSent = await _emailService.SendDclSubmittedToCoCheckerAsync(
+                        checklist.AssignedToCoChecker.Email,
+                        checklist.AssignedToCoChecker.Name,
+                        checklist.DclNo,
+                        submittedByName);
+
+                    if (!coCheckerEmailSent)
+                    {
+                        _logger.LogWarning("⚠️ Checklist submitted to Co-Checker via update-status but email service reported no delivery for {DclNo}", checklist.DclNo);
+                    }
+                }
+                else
+                {
+                    coCheckerEmailReason = checklist.AssignedToCoChecker == null
+                        ? "Assigned Co-Checker was not loaded for this checklist"
+                        : "Assigned Co-Checker has no email address";
+                    _logger.LogWarning("⚠️ Checklist submitted to Co-Checker via update-status but email was skipped for {DclNo}: {Reason}", checklist.DclNo, coCheckerEmailReason);
+                }
+            }
+            catch (Exception emailEx)
+            {
+                coCheckerEmailReason = emailEx.Message;
+                _logger.LogWarning(emailEx, "⚠️ Checklist submitted to Co-Checker via update-status but email delivery failed for {DclNo}", checklist.DclNo);
+            }
+
             // Reload checklist with all related data for response
             var updatedChecklist = await _context.Checklists
                 .Include(c => c.Documents)
@@ -1672,6 +1714,13 @@ public class CoCreatorController : ControllerBase
             return Ok(new
             {
                 message = "Checklist submitted to Co-Checker successfully",
+                emailNotification = new
+                {
+                    attempted = coCheckerEmailAttempted,
+                    sent = coCheckerEmailSent,
+                    skipped = !coCheckerEmailAttempted,
+                    reason = coCheckerEmailReason
+                },
                 checklist = new
                 {
                     id = updatedChecklist.Id,
@@ -1933,6 +1982,70 @@ public class CoCreatorController : ControllerBase
         return null;
     }
 
+    private async Task<string?> ValidateDeferredDocumentsForRmAsync(
+        Checklist checklist,
+        SubmitToRMRequest? request = null)
+    {
+        var deferredEntries = new List<(string Name, string? DeferralNumber)>();
+
+        if (request?.Documents != null)
+        {
+            deferredEntries = request.Documents
+                .SelectMany(category => category.DocList ?? new List<DocumentUpdateInSubmitDto>())
+                .Where(d => IsDeferredStatus(TryParseDocumentStatus(d.Status)))
+                .Select(d => (
+                    Name: d.Name ?? "Document",
+                    DeferralNumber: d.DeferralNumber
+                ))
+                .ToList();
+        }
+
+        if (!deferredEntries.Any())
+        {
+            deferredEntries = checklist.Documents
+                .SelectMany(category => category.DocList)
+                .Where(d => IsDeferredStatus(d.Status))
+                .Select(d => (
+                    Name: d.Name ?? "Document",
+                    DeferralNumber: d.DeferralNumber
+                ))
+                .ToList();
+        }
+
+        foreach (var deferredEntry in deferredEntries)
+        {
+            var deferralNumber = deferredEntry.DeferralNumber?.Trim();
+            if (string.IsNullOrWhiteSpace(deferralNumber))
+            {
+                return $"Deferred document '{deferredEntry.Name}' must have a deferral number before submission to RM.";
+            }
+
+            var deferral = await _context.Deferrals
+                .FirstOrDefaultAsync(d => d.DeferralNumber == deferralNumber);
+
+            if (deferral == null)
+            {
+                return $"Deferral number {deferralNumber} is invalid.";
+            }
+
+            var checklistCustomerNumber = NormalizeLookupValue(checklist.CustomerNumber);
+            var checklistCustomerName = NormalizeLookupValue(checklist.CustomerName);
+            var deferralCustomerNumber = NormalizeLookupValue(deferral.CustomerNumber);
+            var deferralCustomerName = NormalizeLookupValue(deferral.CustomerName);
+
+            var belongsToChecklistCustomer =
+                (!string.IsNullOrEmpty(checklistCustomerNumber) && checklistCustomerNumber == deferralCustomerNumber) ||
+                (!string.IsNullOrEmpty(checklistCustomerName) && checklistCustomerName == deferralCustomerName);
+
+            if (!belongsToChecklistCustomer)
+            {
+                return $"Deferral number {deferralNumber} does not belong to checklist customer {checklist.CustomerNumber}.";
+            }
+        }
+
+        return null;
+    }
+
     // POST /api/cocreatorChecklist/:id/submit-to-rm
     [HttpPost("{id}/submit-to-rm")]
 
@@ -1969,6 +2082,17 @@ public class CoCreatorController : ControllerBase
             if (lockConflict != null)
             {
                 return lockConflict;
+            }
+
+            var deferredValidationError = await ValidateDeferredDocumentsForRmAsync(checklist, request);
+            if (deferredValidationError != null)
+            {
+                return BadRequest(new
+                {
+                    message = deferredValidationError,
+                    error = deferredValidationError,
+                    code = "DEFERRED_DEFERRAL_INVALID"
+                });
             }
 
             /* ============================================================
