@@ -24,10 +24,10 @@ namespace NCBA.DCL.Data
                 throw new InvalidOperationException("Unsafe SQL identifier detected during schema initialization.");
             }
 
-            var exists = await context.Database.SqlQueryRaw<int>($@"
+                        var exists = await context.Database.SqlQueryRaw<int>($@"
                 SELECT COUNT(*) AS Value
                 FROM INFORMATION_SCHEMA.COLUMNS
-                WHERE TABLE_SCHEMA = DATABASE()
+                                WHERE TABLE_SCHEMA = 'dbo'
                   AND TABLE_NAME = {{0}}
                   AND COLUMN_NAME = {{1}}",
                 tableName,
@@ -41,7 +41,7 @@ namespace NCBA.DCL.Data
 
 #pragma warning disable EF1002
             await context.Database.ExecuteSqlRawAsync(
-                $"ALTER TABLE `{tableName}` ADD COLUMN `{columnName}` {columnDefinition}");
+                $"ALTER TABLE [{tableName}] ADD [{columnName}] {columnDefinition}");
 #pragma warning restore EF1002
         }
 
@@ -72,15 +72,16 @@ namespace NCBA.DCL.Data
                 // Ensure missing columns exist (as a fallback for migration issues)
                 try
                 {
-                    await EnsureColumnExistsAsync(context, "Deferrals", "NextDueDate", "datetime(6) NULL");
-                    await EnsureColumnExistsAsync(context, "Deferrals", "NextDocumentDueDate", "datetime(6) NULL");
-                    await EnsureColumnExistsAsync(context, "Deferrals", "SlaExpiry", "datetime(6) NULL");
-                    await EnsureColumnExistsAsync(context, "Extensions", "NextDueDate", "datetime(6) NULL");
-                    await EnsureColumnExistsAsync(context, "Extensions", "NextDocumentDueDate", "datetime(6) NULL");
-                    await EnsureColumnExistsAsync(context, "Extensions", "SlaExpiry", "datetime(6) NULL");
+                    await EnsureColumnExistsAsync(context, "Deferrals", "NextDueDate", "datetime2 NULL");
+                    await EnsureColumnExistsAsync(context, "Deferrals", "NextDocumentDueDate", "datetime2 NULL");
+                    await EnsureColumnExistsAsync(context, "Deferrals", "SlaExpiry", "datetime2 NULL");
+                    await EnsureColumnExistsAsync(context, "Extensions", "NextDueDate", "datetime2 NULL");
+                    await EnsureColumnExistsAsync(context, "Extensions", "NextDocumentDueDate", "datetime2 NULL");
+                    await EnsureColumnExistsAsync(context, "Extensions", "SlaExpiry", "datetime2 NULL");
                     await EnsureColumnExistsAsync(context, "Deferrals", "DaysSought", "int NOT NULL DEFAULT 0");
                     await EnsureColumnExistsAsync(context, "DeferralDocuments", "DaysSought", "int NULL");
-                    await EnsureColumnExistsAsync(context, "DeferralDocuments", "NextDocumentDueDate", "datetime(6) NULL");
+                    await EnsureColumnExistsAsync(context, "DeferralDocuments", "NextDocumentDueDate", "datetime2 NULL");
+                    await EnsureColumnExistsAsync(context, "Users", "ActiveSessionId", "nvarchar(max) NULL");
 
                     Console.WriteLine("✅ Database schema columns verified");
                 }

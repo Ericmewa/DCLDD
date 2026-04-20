@@ -1,8 +1,8 @@
-# Multi-Factor Authentication (MFA) & Single Sign-On (SSO) Implementation Guide
+# Active Directory Authentication & MFA Implementation Guide
 
 ## Overview
 
-This guide covers the complete end-to-end implementation of Multi-Factor Authentication (MFA) and Single Sign-On (SSO) for the DCL Banking System. Both features are production-ready with enterprise-grade security.
+This guide covers the current end-to-end authentication implementation for the DCL Banking System: Active Directory credential validation followed by application-managed Multi-Factor Authentication (MFA). Legacy SSO data models still exist in the schema, but the active login experience now uses AD plus email MFA.
 
 ## Table of Contents
 
@@ -26,13 +26,13 @@ The following models have been created in `Models/`:
 - **MFASetup.cs** - Stores user MFA configuration
 - **MFALog.cs** - Logs MFA authentication attempts
 - **TrustedDevice.cs** - Manages trusted devices for users
-- **SSOProvider.cs** - Stores SSO provider configurations
-- **SSOConnection.cs** - Tracks user connections to SSO providers
-- **SSOLog.cs** - Logs SSO authentication attempts
+- **SSOProvider.cs** - Legacy SSO provider configuration model retained for compatibility
+- **SSOConnection.cs** - Legacy SSO connection model retained in the schema
+- **SSOLog.cs** - Legacy SSO audit model retained in the schema
 
 ### 2. Services
 
-Two new services have been created:
+The active authentication services are:
 
 #### MFAService (Services/MFAService.cs)
 
@@ -51,24 +51,29 @@ Handles all MFA operations:
 - `DisableMFAAsync()` - Disables MFA for a user
 - `AddTrustedDeviceAsync()` - Marks a device as trusted
 
-#### SSOService (Services/SSOService.cs)
+#### AuthService (Services/AuthService.cs)
 
-Handles all SSO operations:
-- OAuth2/OpenID Connect authorization URL generation
-- OAuth2 callback handling
-- User creation/linking with SSO providers
-- Token refresh
-- SSO logging
+Handles the active login flow:
+- Active Directory credential validation via the upstream AD login API
+- Local user resolution and optional auto-provisioning
+- Email MFA issuance and verification
+- JWT issuance after successful MFA
 
 **Key Methods:**
-- `GenerateAuthorizationUrlAsync()` - Creates OAuth authorization URL
-- `HandleCallbackAsync()` - Processes OAuth callback and authenticates user
-- `LinkAccountAsync()` - Links SSO account to existing user
-- `UnlinkAccountAsync()` - Unlinks SSO account from user
+- `LoginAsync()` - Validates AD credentials and starts the MFA step
+- `VerifyEmailMFAAsync()` - Verifies the one-time email code and issues JWT
+- `ResendMFACodeAsync()` - Regenerates and resends the email MFA code
+
+#### ADService (Services/ADService.cs)
+
+Handles the upstream Active Directory integration:
+- Calls `BaseURL:ADLogin`
+- Sends the APIM subscription key when configured
+- Normalizes upstream AD responses into application-friendly results
 
 ### 3. Updated AuthController (Controllers/AuthController.cs)
 
-New endpoints added:
+Authentication endpoints in active use:
 
 #### MFA Endpoints
 - `POST /api/admin/auth/mfa/setup` - Start MFA setup
@@ -78,17 +83,10 @@ New endpoints added:
 - `GET /api/admin/auth/mfa/status` - Get MFA status
 - `POST /api/admin/auth/mfa/trust-device` - Mark device as trusted
 
-#### SSO Endpoints
-- `GET /api/admin/auth/sso/providers` - Get available SSO providers
-- `POST /api/admin/auth/sso/authorize` - Initialize SSO login
-- `POST /api/admin/auth/sso/callback` - Handle SSO callback
-- `POST /api/admin/auth/sso/link` - Link SSO account
-- `POST /api/admin/auth/sso/unlink` - Unlink SSO account
-- `GET /api/admin/auth/sso/connections` - Get user's SSO connections
-
 #### Updated Login Endpoint
 The login endpoint now supports:
-- MFA verification during login
+- Active Directory authentication before local access checks
+- Email MFA verification during login
 - Returns `isMFARequired` and `mfaSessionToken` when MFA is needed
 
 ---
@@ -97,7 +95,7 @@ The login endpoint now supports:
 
 ### 1. API Hooks
 
-New RTK Query API files:
+Active RTK Query API files:
 
 #### mfaApi.js
 ```javascript
@@ -109,15 +107,7 @@ useGetMFAStatusQuery()         // GET status
 useTrustDeviceMutation()       // POST trust device
 ```
 
-#### ssoApi.js
-```javascript
-useGetSSOProvidersQuery()      // GET providers
-useInitializeSSOLoginMutation() // POST authorize
-useHandleSSOCallbackMutation() // POST callback
-useLinkSSOAccountMutation()    // POST link
-useUnlinkSSOAccountMutation()  // POST unlink
-useGetSSOConnectionsQuery()    // GET connections
-```
+The previous `ssoApi.js` login slice has been removed from the active frontend login flow.
 
 ### 2. Frontend Components
 
@@ -142,18 +132,7 @@ useGetSSOConnectionsQuery()    // GET connections
    - Allows disabling MFA
    - CSS: MFAManagement.css
 
-#### SSO Components
-
-1. **SSOLogin.jsx**
-   - Displays available SSO providers
-   - Initiates SSO login flow
-   - CSS: SSOLogin.css
-
-2. **SSOManagement.jsx**
-   - Shows linked SSO accounts
-   - Allows unlinking accounts
-   - Shows available providers to link
-   - CSS: SSOManagement.css
+The previous SSO login components have been removed from the active frontend login experience.
 
 ---
 
@@ -171,9 +150,9 @@ This creates tables for:
 - MFASetups
 - MFALogs
 - TrustedDevices
-- SSOProviders
-- SSOConnections
-- SSOLogs
+- SSOProviders (legacy)
+- SSOConnections (legacy)
+- SSOLogs (legacy)
 
 And adds columns to Users table:
 - IsMFAEnabled
@@ -189,6 +168,16 @@ Add the following configuration sections:
 
 ```json
 {
+  "BaseURL": {
+    "ADLogin": "https://your-ad-login-endpoint"
+  },
+  "APIMSubscription": {
+    "SubKey": "YOUR_APIM_SUBSCRIPTION_KEY"
+  },
+  "ActiveDirectory": {
+    "AutoProvisionEnabled": false,
+    "AutoProvisionDefaultRole": "Admin"
+  },
   "MFASettings": {
     "Enabled": true,
     "Required": false,
@@ -196,41 +185,6 @@ Add the following configuration sections:
     "BackupCodeCount": 10,
     "BackupCodeLength": 8,
     "TrustedDeviceDays": 30
-  },
-  "SSOSettings": {
-    "Enabled": true,
-    "Providers": [
-      {
-        "Name": "Google",
-        "DisplayName": "Sign in with Google",
-        "ProviderType": "OAuth2",
-        "ClientId": "YOUR_GOOGLE_CLIENT_ID.apps.googleusercontent.com",
-        "ClientSecret": "YOUR_GOOGLE_CLIENT_SECRET",
-        "Authority": "https://accounts.google.com",
-        "AuthorizationEndpoint": "https://accounts.google.com/o/oauth2/v2/auth",
-        "TokenEndpoint": "https://oauth2.googleapis.com/token",
-        "UserInfoEndpoint": "https://openidconnect.googleapis.com/v1/userinfo",
-        "Scopes": "openid profile email",
-        "IconUrl": "https://www.google.com/favicon.ico",
-        "DisplayOrder": 1,
-        "Enabled": false
-      },
-      {
-        "Name": "Microsoft",
-        "DisplayName": "Sign in with Microsoft",
-        "ProviderType": "OpenIDConnect",
-        "ClientId": "YOUR_MICROSOFT_CLIENT_ID",
-        "ClientSecret": "YOUR_MICROSOFT_CLIENT_SECRET",
-        "Authority": "https://login.microsoftonline.com/common/v2.0",
-        "AuthorizationEndpoint": "https://login.microsoftonline.com/common/oauth2/v2.0/authorize",
-        "TokenEndpoint": "https://login.microsoftonline.com/common/oauth2/v2.0/token",
-        "UserInfoEndpoint": "https://graph.microsoft.com/v1.0/me",
-        "Scopes": "openid profile email",
-        "IconUrl": "https://www.microsoft.com/favicon.ico",
-        "DisplayOrder": 2,
-        "Enabled": false
-      }
-    ]
   }
 }
 ```
@@ -240,8 +194,8 @@ Add the following configuration sections:
 Services are already registered:
 ```csharp
 builder.Services.AddScoped<IMFAService, MFAService>();
-builder.Services.AddScoped<ISSOService, SSOService>();
 builder.Services.AddHttpClient();
+builder.Services.AddHttpClient<IADService, ADService>();
 ```
 
 ---
@@ -317,46 +271,9 @@ Response (Success):
 }
 ```
 
-### SSO API Endpoints
+### Active Directory Login Flow
 
-#### Get SSO Providers
-```
-GET /api/admin/auth/sso/providers
-
-Response:
-{
-  "availableProviders": [
-    {
-      "id": "guid",
-      "providerName": "Google",
-      "displayName": "Sign in with Google",
-      "providerType": "OAuth2",
-      "isEnabled": true,
-      "iconUrl": "https://...",
-      "displayOrder": 1
-    }
-  ],
-  "linkedAccounts": []
-}
-```
-
-#### Initialize SSO Login
-```
-POST /api/admin/auth/sso/authorize
-Content-Type: application/json
-
-{
-  "ssoProviderId": "guid",
-  "redirectUri": "https://yourapp.com/auth/sso/callback"
-}
-
-Response:
-{
-  "authorizationUrl": "https://provider.com/authorize?...",
-  "state": "random_state",
-  "codeChallenge": "pkce_challenge"
-}
-```
+`POST /api/admin/auth/login` first validates the submitted email and password against the configured AD endpoint. If AD authentication succeeds and the user is active in the local application, the API returns an MFA challenge instead of a JWT immediately.
 
 ---
 
@@ -439,25 +356,9 @@ function LoginPage() {
 }
 ```
 
-### Using SSO Login
+### Active Login Screen
 
-```jsx
-import SSOLogin from "./components/SSOLogin";
-
-function LoginPage() {
-  return (
-    <div className="login-form">
-      {/* Email/password login */}
-      <form onSubmit={handleLogin}>
-        {/* ... */}
-      </form>
-
-      {/* SSO Options */}
-      <SSOLogin onSuccess={() => navigate("/admin")} />
-    </div>
-  );
-}
-```
+The current login screen presents a single Active Directory credential form followed by the email MFA verification screen. Legacy SSO provider buttons are no longer part of the active UI.
 
 ### Using MFA Management
 
@@ -509,9 +410,8 @@ function SettingsPage() {
    ```
 
 2. **Integration Tests**
-   - Test MFA flow end-to-end
-   - Test SSO flow with mock provider
-   - Test device trust functionality
+  - Test AD login plus MFA flow end-to-end
+  - Test device trust functionality
 
 3. **Manual Testing**
    - Use Google Authenticator, Authy, or Microsoft Authenticator
@@ -522,6 +422,10 @@ function SettingsPage() {
 ---
 
 ## Security Best Practices
+
+- Keep `APIMSubscription:SubKey` out of source control and provide it via secure configuration.
+- Keep `BaseURL:ADLogin` pointed to the approved upstream Active Directory authentication endpoint.
+- Leave `ActiveDirectory:AutoProvisionEnabled` disabled unless your rollout explicitly requires just-in-time local user creation.
 
 ### 1. TOTP Security
 - ✅ Using HMAC-SHA1 with 30-second time step

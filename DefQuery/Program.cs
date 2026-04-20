@@ -2,7 +2,7 @@ using System;
 using System.Data;
 using System.IO;
 using System.Text.Json;
-using MySqlConnector;
+using Microsoft.Data.SqlClient;
 
 class Program
 {
@@ -27,10 +27,10 @@ class Program
 
         try
         {
-            using var conn = new MySqlConnection(connStr);
+            using var conn = new SqlConnection(connStr);
             conn.Open();
             using var cmd = conn.CreateCommand();
-            cmd.CommandText = "SELECT * FROM Deferrals WHERE DeferralNumber = @num LIMIT 1;";
+            cmd.CommandText = "SELECT TOP 1 * FROM Deferrals WHERE DeferralNumber = @num;";
             cmd.Parameters.AddWithValue("@num", defNumber);
             using var reader = cmd.ExecuteReader();
             if (!reader.Read())

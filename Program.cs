@@ -1,11 +1,8 @@
-
-
 // app.Run();
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Net.Http.Headers;
-using System.Security.Claims;
 using Microsoft.Extensions.FileProviders;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.EntityFrameworkCore;
@@ -17,6 +14,8 @@ using NCBA.DCL.Services;
 using Microsoft.Extensions.Options;
 
 var builder = WebApplication.CreateBuilder(args);
+const string FrontendCorsPolicy = "FrontendCors";
+
 var corsOrigins = builder.Configuration.GetSection("Cors:AllowedOrigins").Get<string[]>() ?? [];
 
 static bool IsLocalOrigin(string value)
@@ -114,28 +113,17 @@ builder.Services.AddControllers()
         options.JsonSerializerOptions.DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull;
     });
 
-// Configure Database (MySQL with Pomelo)
+// Configure Database (SQL Server)
 var connectionString = builder.Configuration.GetConnectionString("DefaultConnection");
 if (string.IsNullOrWhiteSpace(connectionString))
 {
     throw new InvalidOperationException(
-        "Database connection string not configured. Set ConnectionStrings__DefaultConnection via environment variables or user secrets."
+        "Database connection string not configured. Set ConnectionStrings__DefaultConnection via environment variables or appsettings."
     );
 }
-
-ServerVersion serverVersion;
-try
-{
-    serverVersion = ServerVersion.AutoDetect(connectionString);
-}
-catch (Exception)
-{
-    // Fallback for design-time tools or if DB is unreachable
-    serverVersion = new MySqlServerVersion(new Version(8, 0, 0));
-}
-
 builder.Services.AddDbContext<ApplicationDbContext>(options =>
-    options.UseMySql(connectionString, serverVersion));
+    options.UseSqlServer(connectionString, sqlServerOptions =>
+        sqlServerOptions.EnableRetryOnFailure()));
 
 // Configure JWT Authentication
 var jwtSecret = builder.Configuration["JwtSettings:Secret"]
@@ -162,68 +150,6 @@ builder.Services.AddAuthentication(options =>
         ValidAudience = jwtAudience,
         IssuerSigningKey = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(jwtSecret))
     };
-
-    options.Events = new JwtBearerEvents
-    {
-        OnTokenValidated = async context =>
-        {
-            var principal = context.Principal;
-            var userIdClaim = principal?.FindFirst("id")?.Value
-                ?? principal?.FindFirst(ClaimTypes.NameIdentifier)?.Value
-                ?? principal?.FindFirst(System.IdentityModel.Tokens.Jwt.JwtRegisteredClaimNames.Sub)?.Value;
-            var sessionIdClaim = principal?.FindFirst(UserSessionService.SessionIdClaimType)?.Value;
-
-            if (!Guid.TryParse(userIdClaim, out var userId))
-            {
-                context.HttpContext.Items["SessionFailureCode"] = UserSessionService.SessionInvalidCode;
-                context.Fail(UserSessionService.SessionInvalidCode);
-                return;
-            }
-
-            var dbContext = context.HttpContext.RequestServices.GetRequiredService<ApplicationDbContext>();
-            var userSessionService = context.HttpContext.RequestServices.GetRequiredService<UserSessionService>();
-            var user = await dbContext.Users.FindAsync(userId);
-            var now = DateTime.UtcNow;
-            var failureCode = userSessionService.GetValidationFailureCode(user, sessionIdClaim, now);
-            if (failureCode == null)
-            {
-                return;
-            }
-
-            if (user != null && failureCode == UserSessionService.SessionExpiredCode)
-            {
-                userSessionService.EndSession(user, now);
-                await dbContext.SaveChangesAsync();
-            }
-
-            context.HttpContext.Items["SessionFailureCode"] = failureCode;
-            context.Fail(failureCode);
-        },
-        OnChallenge = async context =>
-        {
-            if (context.Response.HasStarted)
-            {
-                return;
-            }
-
-            var failureCode = context.HttpContext.Items["SessionFailureCode"]?.ToString();
-            if (string.IsNullOrWhiteSpace(failureCode))
-            {
-                failureCode = context.AuthenticateFailure?.Message;
-            }
-
-            var userSessionService = context.HttpContext.RequestServices.GetRequiredService<UserSessionService>();
-            context.HandleResponse();
-            context.Response.StatusCode = StatusCodes.Status401Unauthorized;
-            context.Response.ContentType = "application/json";
-
-            await context.Response.WriteAsync(JsonSerializer.Serialize(new
-            {
-                code = failureCode ?? UserSessionService.SessionInvalidCode,
-                message = userSessionService.GetUnauthorizedMessage(failureCode)
-            }));
-        }
-    };
 });
 
 builder.Services.AddAuthorization();
@@ -240,8 +166,8 @@ builder.Services.AddScoped<IAuditLogService, AuditLogService>();
 builder.Services.AddScoped<IAdminService, AdminService>();
 builder.Services.AddScoped<IAuthService, AuthService>();
 builder.Services.AddScoped<IMFAService, MFAService>();
-builder.Services.AddScoped<ISSOService, SSOService>();
 builder.Services.AddScoped<UserSessionService>();
+builder.Services.AddHttpClient<IADService, ADService>();
 builder.Services.AddHostedService<ComplianceDocumentExpiryReminderService>();
 builder.Services.Configure<ChatbotOptions>(builder.Configuration.GetSection("Chatbot"));
 builder.Services.AddSingleton<IChatbotService, ChatbotService>();
@@ -257,7 +183,7 @@ builder.Services.AddHttpClient("ChatbotProxy")
 // Configure CORS
 builder.Services.AddCors(options =>
 {
-    options.AddDefaultPolicy(policy =>
+    options.AddPolicy(FrontendCorsPolicy, policy =>
     {
         policy.WithOrigins(corsOrigins)
               .AllowAnyMethod()
@@ -307,8 +233,8 @@ if (app.Environment.IsDevelopment())
     app.UseSwaggerUI();
 }
 
-// Enable CORS
-app.UseCors();
+app.UseRouting();
+app.UseCors(FrontendCorsPolicy);
 
 // Serve static files from uploads folder
 app.UseStaticFiles();
@@ -323,7 +249,10 @@ app.UseStaticFiles(new StaticFileOptions
     RequestPath = "/uploads"
 });
 
-app.UseHttpsRedirection();
+if (!app.Environment.IsDevelopment())
+{
+    app.UseHttpsRedirection();
+}
 
 app.UseAuthentication();
 app.UseAuthorization();
@@ -347,14 +276,14 @@ using (var scope = app.Services.CreateScope())
             // Ensure the Extensions.LoanAmount column exists
             using (var cmd = conn.CreateCommand())
             {
-                cmd.CommandText = "SELECT COUNT(*) FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'Extensions' AND COLUMN_NAME = 'LoanAmount'";
+                cmd.CommandText = "SELECT COUNT(*) FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = 'dbo' AND TABLE_NAME = 'Extensions' AND COLUMN_NAME = 'LoanAmount'";
                 var countObj = await cmd.ExecuteScalarAsync();
                 var count = Convert.ToInt32(countObj);
                 if (count == 0)
                 {
                     logger.LogInformation("Extensions.LoanAmount column missing; adding column now.");
                     using var alter = conn.CreateCommand();
-                    alter.CommandText = "ALTER TABLE `Extensions` ADD COLUMN `LoanAmount` decimal(65,30) NULL";
+                    alter.CommandText = "ALTER TABLE [Extensions] ADD [LoanAmount] decimal(18,2) NULL";
                     await alter.ExecuteNonQueryAsync();
                     logger.LogInformation("Extensions.LoanAmount column added.");
                 }
@@ -363,14 +292,14 @@ using (var scope = app.Services.CreateScope())
             // Ensure the Extensions.SelectedDocumentsJson column exists in the database.
             using (var cmd2 = conn.CreateCommand())
             {
-                cmd2.CommandText = "SELECT COUNT(*) FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'Extensions' AND COLUMN_NAME = 'SelectedDocumentsJson'";
+                cmd2.CommandText = "SELECT COUNT(*) FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = 'dbo' AND TABLE_NAME = 'Extensions' AND COLUMN_NAME = 'SelectedDocumentsJson'";
                 var countObj2 = await cmd2.ExecuteScalarAsync();
                 var count2 = Convert.ToInt32(countObj2);
                 if (count2 == 0)
                 {
                     logger.LogInformation("Extensions.SelectedDocumentsJson column missing; adding column now.");
                     using var alter2 = conn.CreateCommand();
-                    alter2.CommandText = "ALTER TABLE `Extensions` ADD COLUMN `SelectedDocumentsJson` TEXT NULL";
+                    alter2.CommandText = "ALTER TABLE [Extensions] ADD [SelectedDocumentsJson] nvarchar(max) NULL";
                     await alter2.ExecuteNonQueryAsync();
                     logger.LogInformation("Extensions.SelectedDocumentsJson column added.");
                 }
@@ -391,13 +320,14 @@ using (var scope = app.Services.CreateScope())
     catch (Exception ex)
     {
         logger.LogError(ex, "An error occurred seeding the DB.");
+        throw;
     }
 }
 
-app.MapControllers();
+app.MapControllers().RequireCors(FrontendCorsPolicy);
 
 // Map SignalR hub
-app.MapHub<NCBA.DCL.Hubs.DclHub>("/hub/dcl");
+app.MapHub<NCBA.DCL.Hubs.DclHub>("/hub/dcl").RequireCors(FrontendCorsPolicy);
 
 // Health check endpoint
 app.MapGet("/", () => new { message = "NCBA DCL API is running", version = "1.0.0" });

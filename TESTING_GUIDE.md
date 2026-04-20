@@ -40,8 +40,8 @@ Response will include a `token` field. Copy it for use in subsequent requests.
 
 ### Option A: Using SQL Script (Recommended)
 ```bash
-# Connect to MySQL and run the test data script
-mysql -u root -p ncba_dcl < TEST_DATA.sql
+# Connect to SQL Server and run the test data script
+sqlcmd -S <server> -d <database> -U <username> -P <password> -i TEST_DATA.sql
 ```
 
 ### Option B: Manual Insertion

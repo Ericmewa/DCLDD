@@ -1,16 +1,43 @@
-
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
+using Microsoft.AspNetCore.Hosting;
 using MailKit.Net.Smtp;
 using MailKit.Security;
 using MimeKit;
+using System.Text;
+using System.Text.Json;
+using System.IO;
+using System.Net.Http.Headers;
 
 namespace NCBA.DCL.Services;
 
 public class EmailService : IEmailService
 {
-    private const int SmtpAttemptTimeoutMilliseconds = 8000;
+    private sealed class ResendDeliveryException : Exception
+    {
+        public int StatusCode { get; }
+        public bool IsPermanent { get; }
+
+        public ResendDeliveryException(int statusCode, string message)
+            : base(message)
+        {
+            StatusCode = statusCode;
+            IsPermanent = statusCode is 400 or 401 or 403 or 422;
+        }
+    }
+
+    private const int SmtpAttemptTimeoutMilliseconds = 30000;  // Increased to 30 seconds for slow connections
+    private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
     private readonly ILogger<EmailService> _logger;
+    private readonly IHttpClientFactory _httpClientFactory;
+    private readonly IWebHostEnvironment? _environment;
+    private readonly string? _emailProvider;
+    private readonly string? _resendApiKey;
+    private readonly string _resendBaseUrl;
+    private readonly string _genericEmailBaseUrl;
+    private readonly string? _genericEmailAppId;
+    private readonly string? _genericEmailApiToken;
+    private readonly string[] _genericEmailInternalDomains;
     private readonly string? _smtpHost;
     private readonly int _smtpPort;
     private readonly string? _smtpUser;
@@ -18,10 +45,48 @@ public class EmailService : IEmailService
     private readonly bool _smtpSecure;
     private readonly string? _emailFrom;
     private readonly string _loginUrl;
+    private readonly bool _logOnlyInDevelopment;
 
-    public EmailService(ILogger<EmailService> logger, IConfiguration configuration)
+    public EmailService(ILogger<EmailService> logger, IConfiguration configuration, IHttpClientFactory httpClientFactory, IWebHostEnvironment? environment = null)
     {
         _logger = logger;
+        _httpClientFactory = httpClientFactory;
+        _environment = environment;
+
+        _emailProvider = FirstNonEmpty(
+            configuration["EmailSettings:Provider"],
+            Environment.GetEnvironmentVariable("EMAIL_PROVIDER"));
+
+        _resendApiKey = FirstNonEmpty(
+            configuration["EmailSettings:ResendApiKey"],
+            Environment.GetEnvironmentVariable("RESEND_API_KEY"));
+
+        _resendBaseUrl = FirstNonEmpty(
+            configuration["EmailSettings:ResendBaseUrl"],
+            Environment.GetEnvironmentVariable("RESEND_BASE_URL"))
+            ?? "https://api.resend.com";
+
+        _genericEmailBaseUrl = FirstNonEmpty(
+            configuration["GenericEmailAlerts:BaseUrl"],
+            Environment.GetEnvironmentVariable("GENERIC_EMAIL_ALERTS_BASE_URL"))
+            ?? "https://uatintegrationsistio.ncbagroup.com/generic-email-alerts";
+
+        _genericEmailAppId = FirstNonEmpty(
+            configuration["GenericEmailAlerts:AppId"],
+            Environment.GetEnvironmentVariable("GENERIC_EMAIL_ALERTS_APP_ID"));
+
+        _genericEmailApiToken = FirstNonEmpty(
+            configuration["GenericEmailAlerts:ApiToken"],
+            Environment.GetEnvironmentVariable("GENERIC_EMAIL_ALERTS_API_TOKEN"));
+
+        _genericEmailInternalDomains = configuration
+            .GetSection("GenericEmailAlerts:InternalDomains")
+            .Get<string[]>()?
+            .Where(domain => !string.IsNullOrWhiteSpace(domain))
+            .Select(domain => domain.Trim().TrimStart('@').ToLowerInvariant())
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray()
+            ?? ["ncbagroup.com"];
 
         // Read SMTP configuration from environment or appsettings
         _smtpHost = FirstNonEmpty(
@@ -69,6 +134,12 @@ public class EmailService : IEmailService
             Environment.GetEnvironmentVariable("APP_URL"))
             ?? "http://localhost:5173/login";
 
+        var logOnlyInDevelopmentRaw =
+            configuration["EmailSettings:LogOnlyInDevelopment"]
+            ?? Environment.GetEnvironmentVariable("EMAIL_LOG_ONLY_IN_DEVELOPMENT");
+        _logOnlyInDevelopment = string.IsNullOrWhiteSpace(logOnlyInDevelopmentRaw)
+            || logOnlyInDevelopmentRaw.Equals("true", StringComparison.OrdinalIgnoreCase);
+
         // Log configuration status
         LogEmailConfig();
     }
@@ -89,12 +160,115 @@ public class EmailService : IEmailService
     private void LogEmailConfig()
     {
         _logger.LogInformation("📧 Email Service Config: " +
+            $"PROVIDER: {(!string.IsNullOrWhiteSpace(_emailProvider) ? _emailProvider : "SMTP")}, " +
+            $"GENERIC_EMAIL_ALERTS: {(CanUseGenericEmailAlerts() ? "✅ configured" : "❌ missing")}, " +
+            $"RESEND_API_KEY: {(!string.IsNullOrWhiteSpace(_resendApiKey) ? "✅ set" : "❌ missing")}, " +
             $"SMTP_HOST: {(!string.IsNullOrWhiteSpace(_smtpHost) ? "✅ set" : "❌ missing")}, " +
             $"SMTP_PORT: {(_smtpPort > 0 ? "✅ set" : "❌ missing")}, " +
             $"SMTP_USER: {(!string.IsNullOrWhiteSpace(_smtpUser) ? "✅ set" : "❌ missing")}, " +
             $"SMTP_SECURE: {(_smtpSecure ? "✅ true" : "❌ false")}, " +
             $"EMAIL_FROM: {(!string.IsNullOrWhiteSpace(_emailFrom) ? $"✅ {_emailFrom}" : "❌ missing")}, " +
-            $"LOGIN_URL: {(!string.IsNullOrWhiteSpace(_loginUrl) ? $"✅ {_loginUrl}" : "❌ missing")}");
+            $"LOGIN_URL: {(!string.IsNullOrWhiteSpace(_loginUrl) ? $"✅ {_loginUrl}" : "❌ missing")}, " +
+            $"LOG_ONLY_IN_DEVELOPMENT: {(_logOnlyInDevelopment ? "✅ true" : "❌ false")}");
+    }
+
+    private bool CanUseGenericEmailAlerts()
+    {
+        return !string.IsNullOrWhiteSpace(_genericEmailAppId)
+            && !string.IsNullOrWhiteSpace(_genericEmailApiToken)
+            && !string.IsNullOrWhiteSpace(_genericEmailBaseUrl);
+    }
+
+    private bool IsBankEmailRecipient(string to)
+    {
+        if (string.IsNullOrWhiteSpace(to))
+        {
+            return false;
+        }
+
+        var atIndex = to.LastIndexOf('@');
+        if (atIndex < 0 || atIndex == to.Length - 1)
+        {
+            return false;
+        }
+
+        var domain = to[(atIndex + 1)..].Trim().ToLowerInvariant();
+        return _genericEmailInternalDomains.Contains(domain, StringComparer.OrdinalIgnoreCase);
+    }
+
+    private bool ShouldUseGenericEmailAlerts(string to)
+    {
+        return CanUseGenericEmailAlerts() && IsBankEmailRecipient(to);
+    }
+
+    private bool CanUseResend()
+    {
+        return !string.IsNullOrWhiteSpace(_resendApiKey);
+    }
+
+    private async Task<bool> SendViaResendAsync(string to, string subject, string htmlBody)
+    {
+        var sender = FirstNonEmpty(_emailFrom, _smtpUser);
+        if (string.IsNullOrWhiteSpace(sender))
+        {
+            throw new InvalidOperationException("Email sender address is required for Resend delivery.");
+        }
+
+        using var client = _httpClientFactory.CreateClient();
+        using var request = new HttpRequestMessage(HttpMethod.Post, $"{_resendBaseUrl.TrimEnd('/')}/emails");
+        request.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", _resendApiKey);
+        request.Content = new StringContent(
+            JsonSerializer.Serialize(new
+            {
+                from = sender,
+                to = new[] { to },
+                subject,
+                html = htmlBody,
+                text = StripHtml(htmlBody)
+            }, JsonOptions),
+            Encoding.UTF8,
+            "application/json");
+
+        using var response = await client.SendAsync(request);
+        var responseBody = await response.Content.ReadAsStringAsync();
+
+        if (!response.IsSuccessStatusCode)
+        {
+            throw new ResendDeliveryException((int)response.StatusCode, $"Resend API returned {(int)response.StatusCode}: {responseBody}");
+        }
+
+        _logger.LogInformation("✅ [EMAIL SENT VIA RESEND] To: {To} | Subject: {Subject}", to, subject);
+        return true;
+    }
+
+    private async Task<bool> SendViaGenericEmailAlertsAsync(string to, string subject, string htmlBody)
+    {
+        using var client = _httpClientFactory.CreateClient();
+        using var request = new HttpRequestMessage(HttpMethod.Post, $"{_genericEmailBaseUrl.TrimEnd('/')}/api/Email/send-simple");
+        request.Headers.Add("X-App-Id", _genericEmailAppId);
+        request.Headers.Add("X-Api-Token", _genericEmailApiToken);
+        request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+        request.Content = new StringContent(
+            JsonSerializer.Serialize(new
+            {
+                to,
+                subject,
+                body = htmlBody,
+                isHtml = true
+            }, JsonOptions),
+            Encoding.UTF8,
+            "application/json");
+
+        using var response = await client.SendAsync(request);
+        var responseBody = await response.Content.ReadAsStringAsync();
+
+        if (!response.IsSuccessStatusCode)
+        {
+            throw new InvalidOperationException($"Generic Email Alerts API returned {(int)response.StatusCode}: {responseBody}");
+        }
+
+        _logger.LogInformation("✅ [EMAIL SENT VIA GENERIC EMAIL ALERTS] To: {To} | Subject: {Subject}", to, subject);
+        return true;
     }
 
     private string BuildLoginButtonHtml()
@@ -204,6 +378,81 @@ public class EmailService : IEmailService
         }
 
         htmlBody = EnsureLoginButtonInEmail(htmlBody);
+
+        // In development, keep a local copy of the rendered email for inspection.
+        if (_environment?.IsDevelopment() == true)
+        {
+            try
+            {
+                var logDir = Path.Combine(Directory.GetCurrentDirectory(), "logs", "emails");
+                Directory.CreateDirectory(logDir);
+                var timestamp = DateTime.UtcNow.ToString("yyyyMMdd_HHmmss_fff");
+                var filename = Path.Combine(logDir, $"email_{timestamp}_{Guid.NewGuid().ToString().Substring(0, 8)}_.html");
+               
+                var emailLog = $@"<!DOCTYPE html>
+<html>
+<head>
+    <meta charset='utf-8'>
+    <style>body {{ font-family: monospace; margin: 20px; }} .header {{ background: #f0f0f0; padding: 10px; margin-bottom: 15px; }} .field {{ margin: 8px 0; }} strong {{ display: inline-block; width: 100px; }}</style>
+</head>
+<body>
+    <div class='header'>
+        <h2>📧 Email Log (Development Mode)</h2>
+        <div class='field'><strong>Timestamp:</strong> {DateTime.UtcNow:yyyy-MM-dd HH:mm:ss UTC}</div>
+    </div>
+    <div class='field'><strong>To:</strong> {to}</div>
+    <div class='field'><strong>Subject:</strong> {subject}</div>
+    <div class='field'><strong>From:</strong> {_emailFrom}</div>
+    <hr>
+    <h3>Email Body:</h3>
+    {htmlBody}
+    <hr>
+    <p style='color: #666; font-size: 0.9em;'>This file was generated because the application is running in Development mode. No actual email was sent.</p>
+</body>
+</html>";
+               
+                await File.WriteAllTextAsync(filename, emailLog, Encoding.UTF8);
+                _logger.LogInformation("💾 [DEVELOPMENT MODE] Email logged to file: {File} | To: {To} | Subject: {Subject}", filename, to, subject);
+                if (_logOnlyInDevelopment)
+                {
+                    return true;
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "⚠️ Failed to write development email log");
+            }
+        }
+
+        if (ShouldUseGenericEmailAlerts(to))
+        {
+            try
+            {
+                return await SendViaGenericEmailAlertsAsync(to, subject, htmlBody);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "❌ Generic Email Alerts delivery failed for {To}.", to);
+                return false;
+            }
+        }
+
+        if (CanUseResend())
+        {
+            try
+            {
+                return await SendViaResendAsync(to, subject, htmlBody);
+            }
+            catch (ResendDeliveryException ex) when (ex.IsPermanent)
+            {
+                _logger.LogError(ex, "❌ Resend email delivery failed permanently for {To}. SMTP fallback skipped because the Resend configuration must be fixed.", to);
+                return false;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "⚠️ Resend email delivery failed for {To}. Falling back to SMTP if available.", to);
+            }
+        }
 
         Exception? smtpException = null;
         var attemptSummaries = new List<string>();

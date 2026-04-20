@@ -1,12 +1,12 @@
 # NCBA.DCL - .NET 8 API
 
-This is a .NET 8 translation of the Express.js DCL (Document Checklist) Backend API. It manages document checklists and deferrals in a loan processing workflow using Entity Framework Core with MySQL.
+This is a .NET 8 translation of the Express.js DCL (Document Checklist) Backend API. It manages document checklists and deferrals in a loan processing workflow using Entity Framework Core with SQL Server.
 
 ## Features
 
 - **JWT Authentication** - Secure token-based authentication
 - **Role-Based Access Control** - Admin, RM, CoCreator, CoChecker, Customer roles
-- **Entity Framework Core** - ORM with MySQL (easily switchable to other SQL databases)
+- **Entity Framework Core** - ORM with SQL Server
 - **File Upload** - Document file management
 - **RESTful API** - Standard HTTP methods and status codes
 - **Swagger/OpenAPI** - Interactive API documentation
@@ -14,7 +14,7 @@ This is a .NET 8 translation of the Express.js DCL (Document Checklist) Backend 
 ## Prerequisites
 
 - .NET 8 SDK
-- MySQL Server 8.0 or higher
+- SQL Server 2019 or higher
 - IDE (Visual Studio, VS Code, or Rider)
 
 ## Setup Instructions
@@ -213,11 +213,11 @@ If `dotnet ef` commands fail:
    dotnet build
    ```
 
-4. **Ensure MySQL server is running** before applying migrations
+4. **Ensure SQL Server is reachable** before applying migrations
 
 ## Switching Database Providers
 
-The application is configured to use MySQL via Pomelo.EntityFrameworkCore.MySql, but can easily switch to other providers:
+The application is configured to use SQL Server for runtime database access:
 
 ### SQL Server
 ```bash

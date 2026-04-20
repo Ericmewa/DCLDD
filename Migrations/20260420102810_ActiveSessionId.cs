@@ -1,19 +1,19 @@
-using Microsoft.EntityFrameworkCore.Migrations;
+﻿using Microsoft.EntityFrameworkCore.Migrations;
 
 #nullable disable
 
 namespace NCBA.DCL.Migrations
 {
     /// <inheritdoc />
-    public partial class AddGeneralCommentToChecklist : Migration
+    public partial class ActiveSessionId : Migration
     {
         /// <inheritdoc />
         protected override void Up(MigrationBuilder migrationBuilder)
         {
             migrationBuilder.AddColumn<string>(
-                name: "GeneralComment",
-                table: "Checklists",
-                type: "longtext",
+                name: "ActiveSessionId",
+                table: "Users",
+                type: "nvarchar(max)",
                 nullable: true);
         }
 
@@ -21,8 +21,8 @@ namespace NCBA.DCL.Migrations
         protected override void Down(MigrationBuilder migrationBuilder)
         {
             migrationBuilder.DropColumn(
-                name: "GeneralComment",
-                table: "Checklists");
+                name: "ActiveSessionId",
+                table: "Users");
         }
     }
 }

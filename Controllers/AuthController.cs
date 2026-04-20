@@ -7,6 +7,7 @@ using NCBA.DCL.Helpers;
 using NCBA.DCL.Models;
 using NCBA.DCL.Services;
 using System.Security.Claims;
+using System.Text.RegularExpressions;
 
 namespace NCBA.DCL.Controllers;
 
@@ -14,34 +15,37 @@ namespace NCBA.DCL.Controllers;
 [Route("api/admin/auth")]
 public class AuthController : ControllerBase
 {
-    private const int MaxPasswordAttempts = 3;
+    private readonly IAuthService _authService;
     private readonly ApplicationDbContext _context;
     private readonly JwtTokenGenerator _tokenGenerator;
     private readonly IHostEnvironment _hostEnvironment;
     private readonly IMFAService _mfaService;
-    private readonly ISSOService _ssoService;
     private readonly IEmailService _emailService;
     private readonly UserSessionService _userSessionService;
     private readonly ILogger<AuthController> _logger;
+    private readonly IADService _adService;
 
     public AuthController(
+        IAuthService authService,
         ApplicationDbContext context,
         JwtTokenGenerator tokenGenerator,
         IHostEnvironment hostEnvironment,
         IMFAService mfaService,
-        ISSOService ssoService,
         IEmailService emailService,
         UserSessionService userSessionService,
-        ILogger<AuthController> logger)
+        ILogger<AuthController> logger,
+        IADService adService
+        )
     {
+        _authService = authService;
         _context = context;
         _tokenGenerator = tokenGenerator;
         _hostEnvironment = hostEnvironment;
         _mfaService = mfaService;
-        _ssoService = ssoService;
         _emailService = emailService;
         _userSessionService = userSessionService;
         _logger = logger;
+        _adService = adService;
     }
 
     [HttpPost("register")]
@@ -90,274 +94,118 @@ public class AuthController : ControllerBase
         }
     }
 
+    // [HttpPost("login")]
+    // public async Task<IActionResult> Login([FromBody] LoginRequest request)
+    // {
+    //     var result = await _authService.LoginAsync(
+    //         request,
+    //         GetClientIp(),
+    //         Request.Headers["User-Agent"].ToString(),
+    //         _hostEnvironment.IsDevelopment());
+
+    //     foreach (var header in result.ResponseHeaders)
+    //     {
+    //         Response.Headers.Append(header.Key, header.Value);
+    //     }
+
+    //     return StatusCode(result.StatusCode, result.ResponseBody);
+    // }
     [HttpPost("login")]
-    public async Task<IActionResult> Login([FromBody] LoginRequest request)
+    public async Task<IActionResult> ApiADlogin([FromBody] UserLogin userLoginRequest)
     {
-        try
+        var serviceResult = await _adService.ApiADlogin(userLoginRequest);
+        
+        if (serviceResult.response_code != "200")
         {
-            var user = await _context.Users
-                .Include(u => u.MFASetup)
-                .FirstOrDefaultAsync(u => u.Email == request.Email);
-
-            if (user == null)
+            return Unauthorized(new
             {
-                return NotFound(new { message = "User not found" });
-            }
-
-            if (!user.Active)
-            {
-                return StatusCode(403, new { message = "Account deactivated" });
-            }
-
-            if (user.IsPasswordLocked)
-            {
-                return StatusCode(423, new
-                {
-                    message = "Your password has been blocked after 3 failed attempts. Contact an administrator to unlock your account.",
-                    isPasswordLocked = true
-                });
-            }
-
-            if (!PasswordHasher.VerifyPassword(request.Password, user.Password))
-            {
-                user.FailedLoginAttempts += 1;
-                user.UpdatedAt = DateTime.UtcNow;
-
-                var remainingAttempts = Math.Max(0, MaxPasswordAttempts - user.FailedLoginAttempts);
-                if (user.FailedLoginAttempts >= MaxPasswordAttempts)
-                {
-                    user.IsPasswordLocked = true;
-                    user.PasswordLockedAt = DateTime.UtcNow;
-                    await _mfaService.LogMFAAttemptAsync(user.Id, "PASSWORD", false, "Password locked after maximum failed attempts", GetClientIp());
-                    await _context.SaveChangesAsync();
-
-                    return StatusCode(423, new
-                    {
-                        message = "Your password has been blocked after 3 failed attempts. Contact an administrator to unlock your account.",
-                        isPasswordLocked = true
-                    });
-                }
-
-                await _mfaService.LogMFAAttemptAsync(user.Id, "PASSWORD", false, "Invalid password", GetClientIp());
-                await _context.SaveChangesAsync();
-                return Unauthorized(new
-                {
-                    message = $"Invalid credentials. {remainingAttempts} password attempt{(remainingAttempts == 1 ? string.Empty : "s")} remaining.",
-                    remainingAttempts,
-                    isPasswordLocked = false
-                });
-            }
-
-            if (user.FailedLoginAttempts > 0 || user.IsPasswordLocked || user.PasswordLockedAt.HasValue)
-            {
-                user.FailedLoginAttempts = 0;
-                user.IsPasswordLocked = false;
-                user.PasswordLockedAt = null;
-                user.UpdatedAt = DateTime.UtcNow;
-            }
-
-            // ✅ NEW: Send email-based MFA code on successful password verification
-            // Generate 6-digit MFA code
-            var mfaCode = GenerateSecureCode(6);
-            var mfaCodeHash = HashCode(mfaCode);
-            var mfaSessionToken = GenerateMFASessionToken(user.Id);
-
-            // 🔐 LOG MFA CODE FOR TESTING (REMOVE IN PRODUCTION)
-            Console.WriteLine($"🔒 [MFA CODE FOR TESTING] Code: {mfaCode} | Email: {user.Email} | SessionToken: {mfaSessionToken}");
-            _logger.LogInformation($"🔒 [MFA CODE FOR TESTING] Code: {mfaCode} | Email: {user.Email}");
-
-            // Add code to response header for development (visible in browser Network tab)
-            Response.Headers.Append("X-MFA-Code-Dev", mfaCode);
-            Response.Headers.Append("X-MFA-SessionToken-Dev", mfaSessionToken);
-
-            // Store the MFA code (expires in 10 minutes)
-            var emailMFARecord = new EmailMFACode
-            {
-                Id = Guid.NewGuid(),
-                UserId = user.Id,
-                Code = mfaCodeHash,
-                SessionToken = mfaSessionToken,
-                IsUsed = false,
-                CreatedAt = DateTime.UtcNow,
-                ExpiresAt = DateTime.UtcNow.AddMinutes(10),
-                IpAddress = GetClientIp(),
-                UserAgent = Request.Headers["User-Agent"].ToString()
-            };
-
-            _context.EmailMFACodes.Add(emailMFARecord);
-            await _context.SaveChangesAsync();
-
-            // ✅ Send MFA code via email to all users
-            try
-            {
-                var emailSent = await _emailService.SendEmailVerificationCodeAsync(
-                    user.Email,
-                    mfaCode,
-                    expiryMinutes: 10
-                );
-                if (emailSent)
-                {
-                    _logger.LogInformation($"📧 MFA code sent to email: {user.Email}");
-                }
-                else
-                {
-                    _logger.LogWarning("⚠️ MFA email dispatch failed for {Email}", user.Email);
-
-                    if (!_hostEnvironment.IsDevelopment())
-                    {
-                        _context.EmailMFACodes.Remove(emailMFARecord);
-                        await _context.SaveChangesAsync();
-                        return StatusCode(502, new
-                        {
-                            message = "MFA code could not be delivered. Check email transport settings and try again."
-                        });
-                    }
-
-                    _logger.LogWarning("Development fallback enabled for {Email}; returning MFA test code because SMTP delivery is unavailable.", user.Email);
-                }
-            }
-            catch (Exception emailEx)
-            {
-                _logger.LogError(emailEx, $"Failed to send MFA code to {user.Email}");
-
-                if (!_hostEnvironment.IsDevelopment())
-                {
-                    _context.EmailMFACodes.Remove(emailMFARecord);
-                    await _context.SaveChangesAsync();
-                    return StatusCode(502, new
-                    {
-                        message = "MFA code could not be delivered. Check email transport settings and try again."
-                    });
-                }
-
-                _logger.LogWarning("Development fallback enabled for {Email}; returning MFA test code after SMTP exception.", user.Email);
-            }
-
-            // ✅ Also prepare SMS code for phone number (0719266515 or user's phone)
-            try
-            {
-                const string BACKUP_PHONE = "0719266515";
-                // TODO: Integrate with SMS provider (Twilio, AWS SNS, etc.)
-                // For now, log that SMS would be sent
-                _logger.LogInformation($"📱 MFA code would be sent via SMS to phone: {BACKUP_PHONE}");
-
-                // When SMS service is integrated, uncomment:
-                // await _smsService.SendMFACodeAsync(BACKUP_PHONE, mfaCode);
-            }
-            catch (Exception smsEx)
-            {
-                _logger.LogError(smsEx, "Failed to send SMS MFA code");
-                // Don't fail if SMS fails
-            }
-
-            // Return MFA required response
-            return Ok(new LoginResponse
-            {
-                IsMFARequired = true,
-                MFASessionToken = mfaSessionToken,
-                MFAMethod = "EMAIL",
-                User = null,
-                Token = null,
-                DevTestCode = mfaCode  // ⚠️ DEVELOPMENT ONLY - Remove in production!
+                message = serviceResult.response_message ?? "AD Login failed. Invalid credentials or server error."
             });
         }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Error during login");
-            return StatusCode(500, new { message = ex.Message });
-        }
-    }
 
+        string? accountDetailsString = serviceResult.account_details;
+        string? adCnRaw = null;
+        if (!string.IsNullOrEmpty(accountDetailsString))
+        {
+            var cnSegment = accountDetailsString
+                .Split(',')
+                .FirstOrDefault(s => s.StartsWith("CN=", StringComparison.OrdinalIgnoreCase));
+            if (!string.IsNullOrEmpty(cnSegment) && cnSegment.Length > 3)
+            {
+                adCnRaw = cnSegment.Substring(3).Trim();
+            }
+        }
+
+        if (string.IsNullOrWhiteSpace(adCnRaw))
+        {
+            return BadRequest(new { message = "Could not extract user identifier (CN) from AD response." });
+        }
+
+        string cleansedAdCn = Regex.Replace(adCnRaw, "[^a-zA-Z0-9]", "");
+
+        // Look up the user in your local DB — AD authenticates, but your app still needs
+        // a local User record to attach roles, sessions, logs, and JWT claims to.
+        var user = await _context.Users
+            .FirstOrDefaultAsync(u => u.Email == userLoginRequest.Username && !u.IsArchived);
+
+        if (user == null)
+        {
+            return Unauthorized(new { message = "User is not provisioned in the system. Contact an administrator." });
+        }
+
+        if (!user.Active)
+        {
+            return Unauthorized(new { message = "User account is inactive." });
+        }
+
+        var now = DateTime.UtcNow;
+        
+        // Begin session (same as your MFA flow)
+        _userSessionService.BeginSession(user, now);
+
+        // Generate JWT token
+        var token = _tokenGenerator.GenerateToken(user);
+
+        // Log the successful login
+        var log = new UserLog
+        {
+            Id = Guid.NewGuid(),
+            Action = "LOGIN",
+            TargetUserId = user.Id,
+            TargetEmail = user.Email,
+            PerformedById = user.Id,
+            PerformedByEmail = user.Email,
+            Timestamp = now
+        };
+        _context.UserLogs.Add(log);
+        await _context.SaveChangesAsync();
+
+        _logger.LogInformation($"✅ User {user.Email} successfully logged in via AD");
+
+        return Ok(new LoginResponse
+        {
+            Token = token,
+            IsMFARequired = false,
+            MFAMethod = null,
+            User = new UserResponse
+            {
+                Id = user.Id,
+                Name = user.Name,
+                Email = user.Email,
+                Role = user.Role.ToString(),
+                IsMFAEnabled = user.IsMFAEnabled
+            }
+        });
+    }
+ 
     /// <summary>
     /// Verify email MFA code during login
     /// </summary>
     [HttpPost("verify-email-mfa")]
     public async Task<IActionResult> VerifyEmailMFA([FromBody] VerifyEmailMFARequest request)
     {
-        try
-        {
-            if (string.IsNullOrWhiteSpace(request.SessionToken) || string.IsNullOrWhiteSpace(request.Code))
-            {
-                return BadRequest(new { message = "Session token and code are required" });
-            }
-
-            // Find the MFA record
-            var mfaRecord = await _context.EmailMFACodes
-                .Include(e => e.User)
-                .FirstOrDefaultAsync(e =>
-                    e.SessionToken == request.SessionToken &&
-                    !e.IsUsed &&
-                    e.ExpiresAt > DateTime.UtcNow);
-
-            if (mfaRecord == null)
-            {
-                _logger.LogWarning($"Invalid or expired MFA session: {request.SessionToken}");
-                return BadRequest(new { message = "Invalid or expired MFA session" });
-            }
-
-            // Verify the code
-            var isValidCode = VerifyCode(request.Code, mfaRecord.Code);
-            if (!isValidCode)
-            {
-                _logger.LogWarning($"Invalid MFA code attempt for user {mfaRecord.User?.Email}");
-                await _mfaService.LogMFAAttemptAsync(mfaRecord.UserId, "EMAIL_MFA", false, "Invalid code", GetClientIp());
-                return Unauthorized(new { message = "Invalid MFA code" });
-            }
-
-            // Mark code as used
-            mfaRecord.IsUsed = true;
-            mfaRecord.VerifiedAt = DateTime.UtcNow;
-
-            var user = mfaRecord.User;
-            if (user == null)
-            {
-                return BadRequest(new { message = "User not found for this MFA session" });
-            }
-
-            var now = DateTime.UtcNow;
-            _userSessionService.BeginSession(user, now);
-
-            // Generate JWT token
-            var token = _tokenGenerator.GenerateToken(user);
-
-            // Log successful login
-            var log = new UserLog
-            {
-                Id = Guid.NewGuid(),
-                Action = "LOGIN",
-                TargetUserId = user.Id,
-                TargetEmail = user.Email,
-                PerformedById = user.Id,
-                PerformedByEmail = user.Email,
-                Timestamp = now
-            };
-            _context.UserLogs.Add(log);
-
-            await _mfaService.LogMFAAttemptAsync(user.Id, "EMAIL_MFA", true, null, GetClientIp());
-            await _context.SaveChangesAsync();
-
-            _logger.LogInformation($"✅ User {user.Email} successfully verified email MFA");
-
-            return Ok(new LoginResponse
-            {
-                Token = token,
-                IsMFARequired = false,
-                MFAMethod = "EMAIL",
-                User = new UserResponse
-                {
-                    Id = user.Id,
-                    Name = user.Name,
-                    Email = user.Email,
-                    Role = user.Role.ToString(),
-                    IsMFAEnabled = user.IsMFAEnabled
-                }
-            });
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Error verifying email MFA");
-            return StatusCode(500, new { message = "Error verifying MFA code" });
-        }
+        var result = await _authService.VerifyEmailMFAAsync(request, GetClientIp());
+        return StatusCode(result.StatusCode, result.ResponseBody);
     }
 
     /// <summary>
@@ -366,102 +214,8 @@ public class AuthController : ControllerBase
     [HttpPost("resend-mfa-code")]
     public async Task<IActionResult> ResendMFACode([FromBody] ResendMFACodeRequest request)
     {
-        try
-        {
-            if (string.IsNullOrWhiteSpace(request.SessionToken))
-            {
-                return BadRequest(new { message = "Session token is required" });
-            }
-
-            // Find the MFA record
-            var mfaRecord = await _context.EmailMFACodes
-                .Include(e => e.User)
-                .FirstOrDefaultAsync(e =>
-                    e.SessionToken == request.SessionToken &&
-                    !e.IsUsed &&
-                    e.ExpiresAt > DateTime.UtcNow);
-
-            if (mfaRecord == null)
-            {
-                return BadRequest(new { message = "Invalid or expired MFA session" });
-            }
-
-            // Generate new code
-            var newCode = GenerateSecureCode(6);
-            mfaRecord.Code = HashCode(newCode);
-            mfaRecord.CreatedAt = DateTime.UtcNow;
-            mfaRecord.ExpiresAt = DateTime.UtcNow.AddMinutes(5);
-
-            // ✅ Send new MFA code via email to all users
-            try
-            {
-                var emailSent = await _emailService.SendEmailVerificationCodeAsync(
-                    mfaRecord.User!.Email,
-                    newCode,
-                    expiryMinutes: 5
-                );
-                if (emailSent)
-                {
-                    _logger.LogInformation($"📧 MFA code resent to {mfaRecord.User.Email}");
-                }
-                else
-                {
-                    _logger.LogWarning("⚠️ MFA email resend failed for {Email}", mfaRecord.User.Email);
-
-                    if (!_hostEnvironment.IsDevelopment())
-                    {
-                        return StatusCode(502, new
-                        {
-                            message = "MFA code resend could not be delivered. Check email transport settings and try again."
-                        });
-                    }
-
-                    _logger.LogWarning("Development fallback enabled for {Email}; returning new MFA test code because resend email delivery is unavailable.", mfaRecord.User.Email);
-                }
-            }
-            catch (Exception emailEx)
-            {
-                _logger.LogError(emailEx, $"Failed to resend MFA code to {mfaRecord.User?.Email}");
-
-                if (!_hostEnvironment.IsDevelopment())
-                {
-                    return StatusCode(502, new
-                    {
-                        message = "MFA code resend could not be delivered. Check email transport settings and try again."
-                    });
-                }
-
-                _logger.LogWarning("Development fallback enabled for {Email}; returning new MFA test code after SMTP resend exception.", mfaRecord.User?.Email);
-            }
-
-            // ✅ Also prepare SMS code resend for phone number
-            try
-            {
-                const string BACKUP_PHONE = "0719266515";
-                _logger.LogInformation($"📱 MFA code would be resent via SMS to phone: {BACKUP_PHONE}");
-                // When SMS service is integrated: await _smsService.SendMFACodeAsync(BACKUP_PHONE, newCode);
-            }
-            catch (Exception smsEx)
-            {
-                _logger.LogError(smsEx, "Failed to resend SMS MFA code");
-            }
-
-            await _context.SaveChangesAsync();
-
-            return Ok(new
-            {
-                message = _hostEnvironment.IsDevelopment()
-                    ? "MFA code regenerated. SMTP delivery is unavailable, so use the development code shown in the UI."
-                    : "MFA code resent successfully",
-                expiresIn = 600, // 10 minutes in seconds
-                devTestCode = _hostEnvironment.IsDevelopment() ? newCode : null
-            });
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Error resending MFA code");
-            return StatusCode(500, new { message = "Error resending MFA code" });
-        }
+        var result = await _authService.ResendMFACodeAsync(request, _hostEnvironment.IsDevelopment());
+        return StatusCode(result.StatusCode, result.ResponseBody);
     }
 
     // ==================== MFA Endpoints ====================
@@ -641,196 +395,6 @@ public class AuthController : ControllerBase
         }
     }
 
-    // ==================== SSO Endpoints ====================
-
-    [HttpGet("sso/providers")]
-    public async Task<IActionResult> GetSSOProviders()
-    {
-        try
-        {
-            var providers = await _ssoService.GetEnabledProvidersAsync();
-
-            return Ok(new SSOStatusResponse
-            {
-                AvailableProviders = providers.Select(p => new SSOProviderSetupDto
-                {
-                    Id = p.Id,
-                    ProviderName = p.ProviderName,
-                    DisplayName = p.DisplayName,
-                    ProviderType = p.ProviderType,
-                    IsEnabled = p.IsEnabled,
-                    IconUrl = p.IconUrl,
-                    DisplayOrder = p.DisplayOrder
-                }).ToList()
-            });
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Error getting SSO providers");
-            return StatusCode(500, new { message = "Error retrieving SSO providers" });
-        }
-    }
-
-    [HttpPost("sso/authorize")]
-    public async Task<IActionResult> InitializeSSOLogin([FromBody] SSOLoginInitializeRequest request)
-    {
-        try
-        {
-            var provider = await _context.SSOProviders.FindAsync(request.SSOProviderId);
-            if (provider == null || !provider.IsEnabled)
-                return NotFound(new { message = "SSO provider not found or disabled" });
-
-            var authUrl = await _ssoService.GenerateAuthorizationUrlAsync(
-                request.SSOProviderId,
-                request.RedirectUri ?? $"{Request.Scheme}://{Request.Host}/auth/sso/callback",
-                request.State
-            );
-
-            return Ok(new SSOLoginInitializeResponse { AuthorizationUrl = authUrl });
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Error initializing SSO login");
-            return StatusCode(500, new { message = "Error with SSO initialization" });
-        }
-    }
-
-    [HttpPost("sso/callback")]
-    public async Task<IActionResult> HandleSSOCallback([FromBody] SSOCallbackRequest request)
-    {
-        try
-        {
-            var (success, user, isNewUser, message) = await _ssoService.HandleCallbackAsync(
-                request.SSOProviderId,
-                request.Code,
-                request.State
-            );
-
-            if (!success)
-                return BadRequest(new { message });
-
-            if (user == null)
-            {
-                return BadRequest(new { message = "User not found" });
-            }
-
-            var now = DateTime.UtcNow;
-            _userSessionService.BeginSession(user, now);
-
-            var token = _tokenGenerator.GenerateToken(user);
-
-            await _context.SaveChangesAsync();
-
-            return Ok(new SSOCallbackResponse
-            {
-                Token = token,
-                IsNewUser = isNewUser,
-                User = new UserResponse
-                {
-                    Id = user.Id,
-                    Name = user.Name,
-                    Email = user.Email,
-                    Role = user.Role.ToString(),
-                    IsMFAEnabled = user.IsMFAEnabled
-                },
-                Message = message
-            });
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Error handling SSO callback");
-            return StatusCode(500, new { message = "Error processing SSO login" });
-        }
-    }
-
-    [Authorize]
-    [HttpPost("sso/link")]
-    public async Task<IActionResult> LinkSSOAccount([FromBody] LinkSSOAccountRequest request)
-    {
-        try
-        {
-            var userId = GetCurrentUserId();
-            var provider = await _context.SSOProviders.FindAsync(request.SSOProviderId);
-
-            if (provider == null)
-                return NotFound(new { message = "SSO provider not found" });
-
-            // Handle SSO callback to get user info, then link
-            var (success, user, isNewUser, message) = await _ssoService.HandleCallbackAsync(
-                request.SSOProviderId,
-                request.Code
-            );
-
-            if (!success)
-                return BadRequest(new { message });
-
-            return Ok(new { message = "SSO account linked successfully" });
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Error linking SSO account");
-            return StatusCode(500, new { message = "Error linking SSO account" });
-        }
-    }
-
-    [Authorize]
-    [HttpPost("sso/unlink")]
-    public async Task<IActionResult> UnlinkSSOAccount([FromBody] UnlinkSSOAccountRequest request)
-    {
-        try
-        {
-            var userId = GetCurrentUserId();
-            var user = await _context.Users.FindAsync(userId);
-
-            if (user == null)
-                return NotFound(new { message = "User not found" });
-
-            // Verify password
-            if (!PasswordHasher.VerifyPassword(request.Password, user.Password))
-                return Unauthorized(new { message = "Invalid password" });
-
-            var success = await _ssoService.UnlinkAccountAsync(userId, request.SSOProviderId);
-
-            if (!success)
-                return BadRequest(new { message = "Failed to unlink SSO account" });
-
-            return Ok(new { message = "SSO account unlinked successfully" });
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Error unlinking SSO account");
-            return StatusCode(500, new { message = "Error unlinking SSO account" });
-        }
-    }
-
-    [Authorize]
-    [HttpGet("sso/connections")]
-    public async Task<IActionResult> GetSSOConnections()
-    {
-        try
-        {
-            var userId = GetCurrentUserId();
-            var connections = await _ssoService.GetUserConnectionsAsync(userId);
-
-            return Ok(new SSOStatusResponse
-            {
-                LinkedAccounts = connections.Select(c => new SSOConnectionResponse
-                {
-                    Id = c.Id,
-                    SSOProviderId = c.SSOProviderId,
-                    ProviderName = c.Provider.ProviderName,
-                    ProviderEmail = c.ProviderEmail ?? "",
-                    ConnectedAt = c.CreatedAt
-                }).ToList()
-            });
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Error getting SSO connections");
-            return StatusCode(500, new { message = "Error retrieving SSO connections" });
-        }
-    }
-
     // ==================== Helper Methods ====================
 
     private Guid GetCurrentUserId()
@@ -841,6 +405,12 @@ public class AuthController : ControllerBase
 
     private string GetClientIp()
     {
+        var forwardedFor = Request.Headers["X-Forwarded-For"].FirstOrDefault();
+        if (!string.IsNullOrWhiteSpace(forwardedFor))
+        {
+            return forwardedFor.Split(',')[0].Trim();
+        }
+
         return Request.HttpContext.Connection.RemoteIpAddress?.ToString() ?? "Unknown";
     }
 
