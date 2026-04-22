@@ -8,6 +8,8 @@ public sealed class ComplianceDocumentExpiryReminderService : BackgroundService
 {
     private static readonly TimeSpan ScanInterval = TimeSpan.FromHours(12);
     private static readonly int[] ReminderLeadDays = [3];
+    private static readonly string[] BusinessTimeZoneIds = ["Africa/Nairobi", "East Africa Standard Time"];
+    private static readonly TimeZoneInfo BusinessTimeZone = ResolveBusinessTimeZone();
     private const string ComplianceCategoryName = "Compliance Documents";
 
     private readonly IServiceScopeFactory _scopeFactory;
@@ -39,8 +41,11 @@ public sealed class ComplianceDocumentExpiryReminderService : BackgroundService
         {
             using var scope = _scopeFactory.CreateScope();
             var context = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
-            var today = DateTime.UtcNow.Date;
+            var businessNow = GetBusinessNow();
+            var today = businessNow.Date;
             var reminderWindowEnd = today.AddDays(ReminderLeadDays.Max() + 1);
+            var businessDayStartUtc = GetUtcBoundaryForBusinessDate(today);
+            var businessNextDayStartUtc = GetUtcBoundaryForBusinessDate(today.AddDays(1));
 
             var expiringDocuments = await context.Documents
                 .Where(document => document.ExpiryDate.HasValue
@@ -95,14 +100,25 @@ public sealed class ComplianceDocumentExpiryReminderService : BackgroundService
 
                 foreach (var recipientId in recipientIds)
                 {
-                    var alreadySentToday = await context.Notifications.AnyAsync(
+                    var existingReminder = await context.Notifications.FirstOrDefaultAsync(
                         notification => notification.UserId == recipientId
-                            && notification.Message == message
-                            && notification.CreatedAt >= today,
+                            && notification.CreatedAt >= businessDayStartUtc
+                            && notification.CreatedAt < businessNextDayStartUtc
+                            && notification.Message != null
+                            && notification.Message.Contains(documentName)
+                            && notification.Message.Contains(checklistLabel)
+                            && notification.Message.Contains(expiryDateText)
+                            && notification.Message.Contains("expires in"),
                         cancellationToken);
 
-                    if (alreadySentToday)
+                    if (existingReminder is not null)
                     {
+                        if (!string.Equals(existingReminder.Message, message, StringComparison.Ordinal))
+                        {
+                            existingReminder.Message = message;
+                            existingReminder.UpdatedAt = DateTime.UtcNow;
+                        }
+
                         continue;
                     }
 
@@ -127,5 +143,35 @@ public sealed class ComplianceDocumentExpiryReminderService : BackgroundService
         {
             _logger.LogError(ex, "Failed to process compliance document expiry reminders");
         }
+    }
+
+    private static DateTime GetBusinessNow()
+    {
+        return TimeZoneInfo.ConvertTimeFromUtc(DateTime.UtcNow, BusinessTimeZone);
+    }
+
+    private static DateTime GetUtcBoundaryForBusinessDate(DateTime businessDate)
+    {
+        var businessMidnight = DateTime.SpecifyKind(businessDate.Date, DateTimeKind.Unspecified);
+        return TimeZoneInfo.ConvertTimeToUtc(businessMidnight, BusinessTimeZone);
+    }
+
+    private static TimeZoneInfo ResolveBusinessTimeZone()
+    {
+        foreach (var timeZoneId in BusinessTimeZoneIds)
+        {
+            try
+            {
+                return TimeZoneInfo.FindSystemTimeZoneById(timeZoneId);
+            }
+            catch (TimeZoneNotFoundException)
+            {
+            }
+            catch (InvalidTimeZoneException)
+            {
+            }
+        }
+
+        return TimeZoneInfo.Local;
     }
 }
